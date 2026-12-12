@@ -1,0 +1,6 @@
+{
+  "name": "Buildly Analytics",
+  "description": "Growth analytics, strategy simulator, and product performance workspace for SaaS teams.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

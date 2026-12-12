@@ -258,7 +258,47 @@ export const BusinessDetailModal: React.FC<BusinessDetailModalProps> = ({
   onAddToCrm,
   busyAction,
 }) => {
+  const [sources, setSources] = useState<
+    Array<{
+      id: number;
+      source: string;
+      source_url: string | null;
+      seller_type: string | null;
+      listing_type: string | null;
+      verification_status: string;
+      last_seen_at: string;
+    }>
+  >([]);
+
+  useEffect(() => {
+    if (!business) {
+      setSources([]);
+      return;
+    }
+    let active = true;
+    fetch(`/api/businesses/${business.id}/sources`)
+      .then((r) => (r.ok ? r.json() : { sources: [] }))
+      .then((d) => {
+        if (active) setSources(d.sources ?? []);
+      })
+      .catch(() => {
+        if (active) setSources([]);
+      });
+    return () => {
+      active = false;
+    };
+  }, [business]);
+
   if (!business) return null;
+
+  let provenance: Record<string, string> = {};
+  if (business.field_provenance_json) {
+    try {
+      provenance = JSON.parse(business.field_provenance_json) as Record<string, string>;
+    } catch {
+      provenance = {};
+    }
+  }
 
   return (
     <div
@@ -267,15 +307,21 @@ export const BusinessDetailModal: React.FC<BusinessDetailModalProps> = ({
       aria-labelledby="biz-detail-title"
       className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/70 backdrop-blur-xs"
     >
-      <div className="w-full max-w-lg rounded-xl bg-[#1A1B1F] border border-[#2C2E36] shadow-2xl p-5 space-y-4">
+      <div className="w-full max-w-2xl max-h-[90vh] overflow-y-auto rounded-xl bg-[#1A1B1F] border border-[#2C2E36] shadow-2xl p-5 space-y-4">
         <div className="flex items-start justify-between gap-3">
           <div>
             <span className="text-[11px] font-medium text-[#FF7A45]">
               {business.category} · {business.city}
+              {business.country ? `, ${business.country}` : ''}
             </span>
             <h2 id="biz-detail-title" className="font-display text-lg font-semibold text-[#F4F4F5]">
               {business.name}
             </h2>
+            {(business.seller_type || business.verification_status) && (
+              <div className="text-[11px] text-[#8E929B] mt-0.5">
+                {business.seller_type || 'Business'} · Verification: {business.verification_status || 'not_verified'}
+              </div>
+            )}
           </div>
           <button
             type="button"
@@ -287,7 +333,7 @@ export const BusinessDetailModal: React.FC<BusinessDetailModalProps> = ({
           </button>
         </div>
 
-        <div className="grid grid-cols-2 gap-3 text-xs">
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
           <div className="rounded-lg bg-[#151619] border border-[#24262C] p-3">
             <div className="text-[#737782]">Address</div>
             <div className="text-[#E4E4E7] mt-0.5">{business.address}</div>
@@ -317,15 +363,65 @@ export const BusinessDetailModal: React.FC<BusinessDetailModalProps> = ({
               {business.lead_score !== null ? `${business.lead_score}/100` : 'Not analyzed'}
             </div>
             <div className="text-[11px] text-[#8E929B] mt-0.5">
-              Source: {business.source} ({business.source_date.slice(0, 10)})
+              Primary source: {business.source} ({business.source_date.slice(0, 10)})
             </div>
           </div>
-          {(business.opening_hours ||
+
+          {sources.length > 0 && (
+            <div className="sm:col-span-2 rounded-lg bg-[#151619] border border-[#24262C] p-3 space-y-2">
+              <div className="text-[#737782]">Confirmed Sources ({sources.length})</div>
+              <div className="flex flex-wrap gap-2">
+                {sources.map((src) => (
+                  <div
+                    key={src.id}
+                    className="rounded-lg bg-[#1A1B1F] border border-[#282A33] px-2.5 py-1.5 text-[11px]"
+                  >
+                    <span className="font-mono text-[#FF7A45]">{src.source}</span>
+                    {src.listing_type && (
+                      <span className="text-[#8E929B]"> · {src.listing_type}</span>
+                    )}
+                    {src.source_url && (
+                      <a
+                        href={src.source_url}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="ml-2 text-[#60A5FA] hover:underline"
+                      >
+                        Open
+                      </a>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {Object.keys(provenance).length > 0 && (
+            <div className="sm:col-span-2 rounded-lg bg-[#151619] border border-[#24262C] p-3 space-y-1.5">
+              <div className="text-[#737782]">Field Provenance</div>
+              <div className="flex flex-wrap gap-1.5">
+                {Object.entries(provenance).map(([field, src]) => (
+                  <span
+                    key={field}
+                    className="px-2 py-0.5 rounded bg-[#1F2128] border border-[#2C2F3A] text-[10px] text-[#A1A5B0] font-mono"
+                  >
+                    {field} ← {src}
+                  </span>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {(business.description ||
+            business.opening_hours ||
             business.socials ||
             (business.latitude != null && business.longitude != null) ||
             business.maps_url) && (
-            <div className="col-span-2 rounded-lg bg-[#151619] border border-[#24262C] p-3 space-y-1">
+            <div className="sm:col-span-2 rounded-lg bg-[#151619] border border-[#24262C] p-3 space-y-1">
               <div className="text-[#737782]">Scraped Metadata</div>
+              {business.description && (
+                <div className="text-[#A1A5B0]">{business.description}</div>
+              )}
               {business.opening_hours && (
                 <div className="text-[#A1A5B0]">Hours: {business.opening_hours}</div>
               )}
@@ -338,7 +434,7 @@ export const BusinessDetailModal: React.FC<BusinessDetailModalProps> = ({
                 </div>
               )}
               {business.maps_url && (
-                <div className="text-[#8E929B] truncate">Maps URL: {business.maps_url}</div>
+                <div className="text-[#8E929B] truncate">Source URL: {business.maps_url}</div>
               )}
             </div>
           )}

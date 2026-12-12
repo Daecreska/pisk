@@ -159,6 +159,121 @@ export function getDb(): DatabaseSync {
       finished_at TEXT,
       updated_at TEXT NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS search_batches (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      batch_id TEXT NOT NULL UNIQUE,
+      countries_json TEXT NOT NULL,
+      cities_json TEXT NOT NULL,
+      categories_json TEXT NOT NULL,
+      sources_json TEXT NOT NULL,
+      per_source_limit INTEGER NOT NULL DEFAULT 30,
+      total_limit INTEGER,
+      max_concurrency INTEGER NOT NULL DEFAULT 2,
+      options_json TEXT NOT NULL,
+      status TEXT NOT NULL,
+      total_jobs INTEGER NOT NULL DEFAULT 0,
+      completed_jobs INTEGER NOT NULL DEFAULT 0,
+      failed_jobs INTEGER NOT NULL DEFAULT 0,
+      found_count INTEGER NOT NULL DEFAULT 0,
+      imported_count INTEGER NOT NULL DEFAULT 0,
+      duplicate_count INTEGER NOT NULL DEFAULT 0,
+      error_count INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL,
+      started_at TEXT,
+      finished_at TEXT,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS source_jobs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      batch_id TEXT NOT NULL,
+      source TEXT NOT NULL,
+      country TEXT NOT NULL DEFAULT '',
+      city TEXT NOT NULL,
+      category TEXT NOT NULL,
+      query TEXT NOT NULL,
+      requested_limit INTEGER NOT NULL DEFAULT 30,
+      status TEXT NOT NULL,
+      progress_current INTEGER,
+      progress_total INTEGER,
+      supports_cancel INTEGER NOT NULL DEFAULT 1,
+      supports_progress INTEGER NOT NULL DEFAULT 0,
+      found_count INTEGER NOT NULL DEFAULT 0,
+      imported_count INTEGER NOT NULL DEFAULT 0,
+      duplicate_count INTEGER NOT NULL DEFAULT 0,
+      error_count INTEGER NOT NULL DEFAULT 0,
+      duration_ms INTEGER,
+      post_process_summary TEXT,
+      error_message TEXT,
+      started_at TEXT,
+      finished_at TEXT,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS search_batch_items (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      batch_id TEXT NOT NULL,
+      source_job_id INTEGER NOT NULL REFERENCES source_jobs(id) ON DELETE CASCADE,
+      source TEXT NOT NULL,
+      country TEXT NOT NULL DEFAULT '',
+      city TEXT NOT NULL,
+      category TEXT NOT NULL,
+      status TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS source_runs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      source_job_id INTEGER NOT NULL REFERENCES source_jobs(id) ON DELETE CASCADE,
+      source TEXT NOT NULL,
+      transport TEXT NOT NULL,
+      status TEXT NOT NULL,
+      logs_json TEXT NOT NULL DEFAULT '[]',
+      started_at TEXT NOT NULL,
+      finished_at TEXT
+    );
+
+    CREATE TABLE IF NOT EXISTS business_sources (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      business_id INTEGER NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
+      source TEXT NOT NULL,
+      source_record_id TEXT,
+      source_url TEXT,
+      seller_type TEXT,
+      listing_type TEXT,
+      verification_status TEXT NOT NULL DEFAULT 'not_verified',
+      discovered_at TEXT NOT NULL,
+      last_seen_at TEXT NOT NULL,
+      raw_payload_json TEXT,
+      UNIQUE(business_id, source, source_record_id)
+    );
+
+    CREATE TABLE IF NOT EXISTS source_results (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      source_job_id INTEGER NOT NULL REFERENCES source_jobs(id) ON DELETE CASCADE,
+      business_id INTEGER NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
+      source TEXT NOT NULL,
+      source_record_id TEXT,
+      source_url TEXT,
+      raw_lead_json TEXT NOT NULL,
+      match_level TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS source_errors (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      source_job_id INTEGER REFERENCES source_jobs(id) ON DELETE CASCADE,
+      source TEXT NOT NULL,
+      error_code TEXT NOT NULL,
+      message TEXT NOT NULL,
+      occurred_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_source_jobs_batch ON source_jobs(batch_id);
+    CREATE INDEX IF NOT EXISTS idx_source_jobs_status ON source_jobs(status);
+    CREATE INDEX IF NOT EXISTS idx_business_sources_biz ON business_sources(business_id);
+    CREATE INDEX IF NOT EXISTS idx_business_sources_ext ON business_sources(source, source_record_id);
   `);
 
   // Safe migrations for existing data/buildly.db files
@@ -168,6 +283,14 @@ export function getDb(): DatabaseSync {
   ensureColumn(db, 'businesses', 'socials', 'TEXT');
   ensureColumn(db, 'businesses', 'maps_url', 'TEXT');
   ensureColumn(db, 'businesses', 'place_id', 'TEXT');
+  ensureColumn(db, 'businesses', 'country', 'TEXT');
+  ensureColumn(db, 'businesses', 'description', 'TEXT');
+  ensureColumn(db, 'businesses', 'seller_type', 'TEXT');
+  ensureColumn(db, 'businesses', 'listing_type', 'TEXT');
+  ensureColumn(db, 'businesses', 'discovered_at', 'TEXT');
+  ensureColumn(db, 'businesses', 'last_seen_at', 'TEXT');
+  ensureColumn(db, 'businesses', 'verification_status', "TEXT DEFAULT 'not_verified'");
+  ensureColumn(db, 'businesses', 'field_provenance_json', "TEXT DEFAULT '{}'");
 
   dbInstance = db;
   return db;

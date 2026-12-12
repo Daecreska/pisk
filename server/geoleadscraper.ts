@@ -127,9 +127,13 @@ export function getGeoLeadScraperBackendUrl(db: DatabaseSync): string {
 
 export function resolveMcpServerPath(db: DatabaseSync): string {
   const saved = getSetting(db, 'geoleadscraper_mcp_path', '').trim();
+  const resDir = process.env.LEADHUNTER_RESOURCES_DIR?.trim() || '';
+  const appRoot = process.env.LEADHUNTER_APP_ROOT?.trim() || '';
   const candidates = [
     saved,
     process.env.GEOLEADSCRAPER_MCP_PATH?.trim() || '',
+    resDir ? path.join(resDir, 'geoleadscraper-mcp.mjs') : '',
+    appRoot ? path.join(appRoot, 'server', 'geoleadscraper-mcp.mjs') : '',
     path.resolve(process.cwd(), 'server', 'geoleadscraper-mcp.mjs'),
     path.resolve(process.cwd(), '../geoleadscraper/apps/api/mcp-server.mjs'),
     path.resolve(process.cwd(), 'geoleadscraper/apps/api/mcp-server.mjs'),

@@ -1,8 +1,8 @@
+import dotenv from 'dotenv';
 import 'dotenv/config';
 import express from 'express';
 import path from 'node:path';
 import fs from 'node:fs';
-import { createServer as createViteServer } from 'vite';
 import {
   AiServiceError,
   getProviderAvailability,
@@ -21,13 +21,22 @@ import {
   stopWaitingOnJob,
   type GeoPlatform,
 } from './server/geoleadscraper.ts';
-import { getDashboardData, getSetting, queryBusinesses, queryMarketIntelligence, setSetting } from './server/queries.ts';
+import { parseChatArchiveContent, type ChatPlatform } from './server/leadEngine/adapters/chatImportAdapter.ts';
+import { mergeAndImportLeads } from './server/leadEngine/deduplicator.ts';
+import { MultiSourceEngine } from './server/leadEngine/queueManager.ts';
+import type { BatchOptions, SourceId } from './server/leadEngine/types.ts';
+import { getBusinessSources, getDashboardData, getSetting, queryBusinesses, queryMarketIntelligence, setSetting } from './server/queries.ts';
 
-async function startServer() {
+export async function startServer(options?: { port?: number; host?: string }) {
+  if (process.env.LEADHUNTER_USER_ENV && fs.existsSync(process.env.LEADHUNTER_USER_ENV)) {
+    dotenv.config({ path: process.env.LEADHUNTER_USER_ENV, override: false });
+  }
   const app = express();
   app.use(express.json({ limit: '15mb' }));
 
   const db = getDb();
+  const multiEngine = new MultiSourceEngine(db);
+  await multiEngine.initialize();
 
   // Dashboard aggregated SQLite metrics
   app.get('/api/dashboard', (_req, res) => {
@@ -843,15 +852,192 @@ async function startServer() {
     }
   });
 
-  // Vite middleware in dev or static dist in production
-  const isProd = process.env.NODE_ENV === 'production' && fs.existsSync(path.resolve(process.cwd(), 'dist'));
+  // Multi-Source Scraping Engine routes
+  app.get('/api/businesses/:id/sources', (req, res) => {
+    try {
+      const id = Number(req.params.id);
+      if (!Number.isInteger(id) || id <= 0) {
+        res.status(400).json({ error: 'Invalid business ID.' });
+        return;
+      }
+      const sources = getBusinessSources(db, id);
+      res.json({ sources });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load sources' });
+    }
+  });
+
+  app.get('/api/engine/sources', async (req, res) => {
+    try {
+      const refresh = req.query.refresh === '1';
+      const status = await multiEngine.getAllSourcesStatus(refresh);
+      res.json(status);
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to check source status' });
+    }
+  });
+
+  app.get('/api/engine/batches', (_req, res) => {
+    try {
+      res.json({
+        batches: multiEngine.listBatches(),
+        jobs: multiEngine.listJobs(),
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load batches' });
+    }
+  });
+
+  app.get('/api/engine/jobs/:id', (req, res) => {
+    try {
+      const id = Number(req.params.id);
+      if (!Number.isInteger(id) || id <= 0) {
+        res.status(400).json({ error: 'Invalid job ID.' });
+        return;
+      }
+      res.json(multiEngine.getJobDetails(id));
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load job details' });
+    }
+  });
+
+  app.post('/api/engine/batches', (req, res) => {
+    try {
+      const body = req.body as {
+        countries?: string[];
+        cities?: string[];
+        categories?: string[];
+        sources?: SourceId[];
+        perSourceLimit?: number;
+        totalLimit?: number | null;
+        maxConcurrency?: number;
+        options?: Partial<BatchOptions>;
+      };
+      const result = multiEngine.createBatch({
+        countries: Array.isArray(body.countries) ? body.countries : [],
+        cities: Array.isArray(body.cities) ? body.cities : [],
+        categories: Array.isArray(body.categories) ? body.categories : [],
+        sources: Array.isArray(body.sources) ? body.sources : [],
+        perSourceLimit: typeof body.perSourceLimit === 'number' ? body.perSourceLimit : 30,
+        totalLimit: typeof body.totalLimit === 'number' ? body.totalLimit : null,
+        maxConcurrency: typeof body.maxConcurrency === 'number' ? body.maxConcurrency : 2,
+        options: {
+          enrichMissingContacts: Boolean(body.options?.enrichMissingContacts),
+          runWebsiteAudit: Boolean(body.options?.runWebsiteAudit),
+          runAiAnalysis: Boolean(body.options?.runAiAnalysis),
+          updateLeadScores: Boolean(body.options?.updateLeadScores),
+        },
+      });
+      res.status(201).json(result);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to create search batch' });
+    }
+  });
+
+  app.post('/api/engine/batches/:batchId/pause', (req, res) => {
+    try {
+      multiEngine.pauseBatch(req.params.batchId);
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Pause failed' });
+    }
+  });
+
+  app.post('/api/engine/batches/:batchId/resume', (req, res) => {
+    try {
+      multiEngine.resumeBatch(req.params.batchId);
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Resume failed' });
+    }
+  });
+
+  app.post('/api/engine/batches/:batchId/cancel', async (req, res) => {
+    try {
+      await multiEngine.cancelBatch(req.params.batchId);
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Cancel failed' });
+    }
+  });
+
+  app.post('/api/engine/batches/:batchId/retry', (req, res) => {
+    try {
+      const retried = multiEngine.retryFailedInBatch(req.params.batchId);
+      res.json({ retried });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Retry failed' });
+    }
+  });
+
+  // Chat Miner Archive Import (WhatsApp / Telegram / Signal / Messenger / Instagram)
+  app.post('/api/chat-import/preview', (req, res) => {
+    try {
+      const { filename, content, platform, defaultCity, defaultCategory } = req.body as {
+        filename?: string;
+        content?: string;
+        platform?: ChatPlatform;
+        defaultCity?: string;
+        defaultCategory?: string;
+      };
+      if (!filename || !content) {
+        res.status(400).json({ error: 'Filename and chat export content are required.' });
+        return;
+      }
+      const parsed = parseChatArchiveContent(
+        filename,
+        content,
+        platform || 'auto',
+        defaultCity,
+        defaultCategory,
+      );
+      res.json(parsed);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to parse chat archive' });
+    }
+  });
+
+  app.post('/api/chat-import/commit', (req, res) => {
+    try {
+      const { filename, content, platform, defaultCity, defaultCategory } = req.body as {
+        filename?: string;
+        content?: string;
+        platform?: ChatPlatform;
+        defaultCity?: string;
+        defaultCategory?: string;
+      };
+      if (!filename || !content) {
+        res.status(400).json({ error: 'Filename and chat export content are required.' });
+        return;
+      }
+      const parsed = parseChatArchiveContent(
+        filename,
+        content,
+        platform || 'auto',
+        defaultCity,
+        defaultCategory,
+      );
+      const result = mergeAndImportLeads(db, null, parsed.leads);
+      res.json({ ...result, platform: parsed.platform, uniqueSenders: parsed.uniqueSenders });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Chat archive commit failed' });
+    }
+  });
+
+  // Vite middleware in dev or static dist in production / Electron
+  const appRoot = process.env.LEADHUNTER_APP_ROOT || process.cwd();
+  const distPath = path.resolve(appRoot, 'dist');
+  const isProd =
+    (process.env.NODE_ENV === 'production' || process.env.LEADHUNTER_EMBEDDED === '1') &&
+    fs.existsSync(distPath);
+
   if (isProd) {
-    const distPath = path.resolve(process.cwd(), 'dist');
     app.use(express.static(distPath));
     app.get('*', (_req, res) => {
       res.sendFile(path.join(distPath, 'index.html'));
     });
   } else {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
@@ -859,13 +1045,37 @@ async function startServer() {
     app.use(vite.middlewares);
   }
 
-  const PORT = 3000;
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Buildly server running on http://0.0.0.0:${PORT}`);
+  const port = options?.port ?? (Number(process.env.PORT) || 3000);
+  const host = options?.host ?? '0.0.0.0';
+  const server = await new Promise<import('node:http').Server>((resolve, reject) => {
+    const srv = app.listen(port, host, () => resolve(srv));
+    srv.once('error', reject);
   });
+
+  const addr = server.address();
+  const boundPort = typeof addr === 'object' && addr ? addr.port : port;
+  const shutdown = () => {
+    multiEngine.shutdown();
+    server.close();
+  };
+
+  return { app, server, port: boundPort, shutdown };
 }
 
-startServer().catch((err) => {
-  console.error('Failed to start server:', err);
-  process.exit(1);
-});
+if (process.env.LEADHUNTER_EMBEDDED !== '1') {
+  startServer()
+    .then(({ server, port, shutdown }) => {
+      console.log(`Buildly server running on http://0.0.0.0:${port}`);
+      const gracefulShutdown = () => {
+        shutdown();
+        server.close(() => process.exit(0));
+      };
+      process.once('SIGINT', gracefulShutdown);
+      process.once('SIGTERM', gracefulShutdown);
+    })
+    .catch((err) => {
+      console.error('Failed to start server:', err);
+      process.exit(1);
+    });
+}
+

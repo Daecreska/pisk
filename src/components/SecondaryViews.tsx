@@ -17,6 +17,7 @@ import type {
   BusinessRecord,
   CrmRecord,
   CrmStage,
+  EngineRuntimeDiagnostics,
   ReportRecord,
   SettingsPayload,
   WebsiteAuditRecord,
@@ -811,6 +812,7 @@ export const MarketIntelligenceView: React.FC<MarketIntelligenceViewProps> = ({
 /* ---------------- Settings View ---------------- */
 interface SettingsViewProps {
   settings: SettingsPayload | null;
+  engineDiagnostics?: EngineRuntimeDiagnostics | null;
   onSaveSettings: (next: {
     workspaceName: string;
     aiProvider: 'gemini' | 'groq';
@@ -823,6 +825,7 @@ interface SettingsViewProps {
 
 export const SettingsView: React.FC<SettingsViewProps> = ({
   settings,
+  engineDiagnostics,
   onSaveSettings,
   onTestApi,
 }) => {
@@ -992,6 +995,26 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               {settings?.providers.groqConfigured ? 'Configured on server' : 'Not configured'}
             </span>
           </div>
+          {engineDiagnostics && (
+            <>
+              {(
+                [
+                  ['GOOGLE_PLACES_API_KEY', engineDiagnostics.secretsStatus.googlePlacesConfigured],
+                  ['TWOGIS_API_KEY', engineDiagnostics.secretsStatus.twoGisApiConfigured],
+                  ['YANDEX_MAPS_API_KEY', engineDiagnostics.secretsStatus.yandexMapsApiConfigured],
+                  ['AVITO_CLIENT_ID / SECRET', engineDiagnostics.secretsStatus.avitoApiConfigured],
+                  ['VK_ACCESS_TOKEN', engineDiagnostics.secretsStatus.vkTokenConfigured],
+                ] as const
+              ).map(([envName, isSet]) => (
+                <div key={envName} className="flex items-center justify-between pt-1 border-t border-[#202229]">
+                  <span className="text-[#8E929B] font-mono">{envName}</span>
+                  <span className={isSet ? 'text-[#22C55E] font-medium' : 'text-[#8E929B]'}>
+                    {isSet ? 'Configured on server' : 'Not configured'}
+                  </span>
+                </div>
+              ))}
+            </>
+          )}
         </div>
 
         <div className="flex flex-wrap items-center gap-3 pt-1">

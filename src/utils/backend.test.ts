@@ -389,3 +389,243 @@ test(
   }),
 );
 
+import { mergeAndImportLeads } from '../../server/leadEngine/deduplicator';
+import { parseChatArchiveContent } from '../../server/leadEngine/adapters/chatImportAdapter';
+import { classifyAvitoSeller } from '../../server/leadEngine/adapters/avitoAdapter';
+import { MultiSourceEngine } from '../../server/leadEngine/queueManager';
+import type { LeadRecord } from '../../server/leadEngine/types';
+
+function makeLead(overrides: Partial<LeadRecord>): LeadRecord {
+  const now = new Date().toISOString();
+  return {
+    source: 'google_maps',
+    source_record_id: null,
+    source_url: null,
+    name: 'Default Business',
+    business_type: 'Барбершопы',
+    description: null,
+    country: 'Belarus',
+    city: 'Гомель',
+    address: 'Советская 10',
+    latitude: null,
+    longitude: null,
+    phone: null,
+    email: null,
+    website: null,
+    social_links: [],
+    rating: null,
+    review_count: null,
+    opening_hours: null,
+    seller_type: 'Business Listing',
+    listing_type: 'place',
+    discovered_at: now,
+    last_seen_at: now,
+    verification_status: 'verified',
+    field_provenance: {},
+    ...overrides,
+  };
+}
+
+test(
+  '5-level deduplicator merges multi-source leads, preserves field provenance, and keeps separate branches distinct',
+  withTempDb((db) => {
+    const first = mergeAndImportLeads(db, null, [
+      makeLead({
+        source: 'google_maps',
+        source_record_id: 'gm_1',
+        name: 'Boroda Barber Shop',
+        city: 'Гомель',
+        address: 'ул. Советская 28',
+        phone: '+375 29 111-22-33',
+        website: 'https://borodabarber.by',
+        rating: 4.8,
+        review_count: 42,
+      }),
+    ]);
+    assert.equal(first.imported, 1);
+
+    // Same business from 2GIS via normalized domain + phone, adding email and opening_hours without erasing rating
+    const second = mergeAndImportLeads(db, null, [
+      makeLead({
+        source: '2gis',
+        source_record_id: '2gis_99',
+        name: 'Борода Барбершоп',
+        city: 'Гомель',
+        address: 'Советская ул., 28',
+        phone: null,
+        email: 'hello@borodabarber.by',
+        website: 'http://www.borodabarber.by/about',
+        opening_hours: '09:00-21:00',
+        rating: null,
+        review_count: 15,
+      }),
+    ]);
+    assert.equal(second.imported, 0);
+    assert.equal(second.duplicates, 1);
+
+    // Separate franchise branch in the same city at a DIFFERENT street number with same domain -> must NOT merge!
+    const third = mergeAndImportLeads(db, null, [
+      makeLead({
+        source: 'yandex_maps',
+        source_record_id: 'ym_2',
+        name: 'Boroda Barber Shop',
+        city: 'Гомель',
+        address: 'пр. Ленина 55',
+        phone: '+375 29 111-22-33',
+        website: 'https://borodabarber.by',
+      }),
+    ]);
+    assert.equal(third.imported, 1);
+
+    const rows = queryBusinesses(db, {});
+    assert.equal(rows.length, 2);
+
+    const mainBranch = rows.find((r) => String(r.address ?? '').includes('28')) as Record<string, unknown>;
+    assert.equal(mainBranch.email, 'hello@borodabarber.by');
+    assert.equal(mainBranch.phone, '+375 29 111-22-33');
+    assert.equal(mainBranch.opening_hours, '09:00-21:00');
+    assert.equal(mainBranch.rating, 4.8);
+    assert.equal(mainBranch.sources_count, 2);
+    const prov = JSON.parse(String(mainBranch.field_provenance_json || '{}')) as Record<string, string>;
+    assert.equal(prov.phone, 'google_maps');
+    assert.equal(prov.email, '2gis');
+  }),
+);
+
+test(
+  'ChatImportAdapter parses WhatsApp and Telegram archives and imports real contact leads into SQLite',
+  withTempDb((db) => {
+    const waText = [
+      '12.05.2025, 10:15 - Алексей Стоматология: Привет! Наш сайт https://dent-gomel.by и телефон +375291234567',
+      '12.05.2025, 10:18 - Ольга: Просто сообщение без контактов',
+    ].join('\n');
+
+    const waParsed = parseChatArchiveContent('whatsapp-chat.txt', waText, 'auto', 'Гомель', 'Стоматологии');
+    assert.equal(waParsed.platform, 'whatsapp');
+    assert.equal(waParsed.totalMessages, 2);
+    assert.equal(waParsed.leads.length, 2);
+    const contactLead = waParsed.leads.find((l) => l.phone !== null)!;
+    assert.equal(contactLead.phone, '+375291234567');
+    assert.equal(contactLead.website, 'https://dent-gomel.by');
+
+    const tgJson = JSON.stringify({
+      name: 'Belarus Business Chat',
+      messages: [
+        {
+          id: 1,
+          type: 'message',
+          date: '2025-06-01T12:00:00',
+          from: 'Автосервис Форсаж',
+          text: ['Пишите на ', { type: 'email', text: 'info@forsazh.by' }],
+        },
+      ],
+    });
+    const tgParsed = parseChatArchiveContent('result.json', tgJson, 'telegram', 'Минск', 'Автосервисы');
+    assert.equal(tgParsed.platform, 'telegram');
+    assert.equal(tgParsed.leads.length, 1);
+    assert.equal(tgParsed.leads[0].email, 'info@forsazh.by');
+
+    const importRes = mergeAndImportLeads(db, null, [contactLead, ...tgParsed.leads]);
+    assert.equal(importRes.imported, 2);
+  }),
+);
+
+test('AvitoAdapter classifyAvitoSeller distinguishes stores, service providers, companies, and unknowns', () => {
+  assert.equal(
+    classifyAvitoSeller({ sellerTypeLabel: 'Магазин', isCompany: true }).sellerType,
+    'Store',
+  );
+  assert.equal(
+    classifyAvitoSeller({ category: 'Услуги', title: 'Ремонт авто', isCompany: true }).sellerType,
+    'Service Provider',
+  );
+  assert.equal(
+    classifyAvitoSeller({ sellerName: 'ООО Вектор', isCompany: true }).sellerType,
+    'Business Seller',
+  );
+  assert.equal(
+    classifyAvitoSeller({ sellerTypeLabel: 'Частное лицо', isCompany: false }).sellerType,
+    'Unknown Seller Type',
+  );
+});
+
+test(
+  'MultiSourceEngine creates matrix batches, reports honest not_verified when keys missing, and supports pause/resume/cancel/recovery',
+  withTempDb(async (db) => {
+    // Ensure all external source keys are unset in test environment
+    const envKeys = [
+      'GOOGLE_PLACES_API_KEY',
+      'TWOGIS_API_KEY',
+      'YANDEX_MAPS_API_KEY',
+      'AVITO_CLIENT_ID',
+      'AVITO_CLIENT_SECRET',
+      'VK_ACCESS_TOKEN',
+    ];
+    const savedEnv: Record<string, string | undefined> = {};
+    for (const k of envKeys) {
+      savedEnv[k] = process.env[k];
+      delete process.env[k];
+    }
+    setSetting(db, 'geoleadscraper_backend_url', 'http://127.0.0.1:59998');
+
+    try {
+      const engine = new MultiSourceEngine(db);
+      await engine.initialize();
+
+      const { sources } = await engine.getAllSourcesStatus(true);
+      assert.equal(sources.length, 6);
+      assert.equal(sources.find((s) => s.source === 'vk')?.status, 'not_verified');
+      assert.equal(sources.find((s) => s.source === 'yandex_maps')?.status, 'not_verified');
+      assert.equal(sources.find((s) => s.source === 'chat_import')?.status, 'connected');
+
+      const { batchId, totalJobs } = engine.createBatch({
+        countries: ['Belarus'],
+        cities: ['Гомель', 'Минск'],
+        categories: ['Барбершопы'],
+        sources: ['vk', 'yandex_maps'],
+        perSourceLimit: 10,
+        totalLimit: 50,
+        maxConcurrency: 2,
+        options: {
+          enrichMissingContacts: false,
+          runWebsiteAudit: false,
+          runAiAnalysis: false,
+          updateLeadScores: false,
+        },
+      });
+      assert.equal(totalJobs, 4); // 1 country * 2 cities * 1 category * 2 sources
+
+      // Wait briefly for unconfigured jobs to honestly fail without faking leads
+      for (let i = 0; i < 20; i++) {
+        await new Promise((r) => setTimeout(r, 150));
+        const b = engine.listBatches().find((x: any) => x.batch_id === batchId) as any;
+        if (b && b.status !== 'running') break;
+      }
+
+      const batches = engine.listBatches() as Array<{ batch_id: string; status: string; failed_jobs: number; imported_count: number }>;
+      const batch = batches.find((b) => b.batch_id === batchId)!;
+      assert.equal(batch.status, 'failed');
+      assert.equal(batch.failed_jobs, 4);
+      assert.equal(batch.imported_count, 0);
+
+      // Verify pause/resume & recovery paths
+      engine.pauseBatch(batchId);
+      assert.equal((engine.listBatches().find((b: any) => b.batch_id === batchId) as any).status, 'paused');
+
+      // Simulate interrupted jobs on reboot
+      db.prepare("UPDATE source_jobs SET status = 'collecting' WHERE batch_id = ?").run(batchId);
+      const recovered = engine.recoverInterruptedJobs();
+      assert.equal(recovered, 4);
+
+      await engine.cancelBatch(batchId);
+      engine.shutdown();
+      await new Promise((r) => setTimeout(r, 300));
+    } finally {
+      for (const k of envKeys) {
+        if (savedEnv[k] !== undefined) process.env[k] = savedEnv[k];
+      }
+    }
+  }),
+);
+
+

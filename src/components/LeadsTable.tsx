@@ -338,9 +338,20 @@ export const LeadsTable: React.FC<LeadsTableProps> = ({
                       />
                     </td>
                     <td className="py-3 pr-4">
-                      <div className="font-medium text-[#E4E4E7]">{row.name}</div>
-                      <div className="text-[11px] text-[#737782] truncate max-w-[220px]">
+                      <div className="flex items-center gap-1.5">
+                        <span className="font-medium text-[#E4E4E7]">{row.name}</span>
+                        {typeof row.sources_count === 'number' && row.sources_count > 1 && (
+                          <span
+                            title={`Confirmed in: ${row.sources_list || row.source}`}
+                            className="px-1.5 py-0.5 rounded bg-[#22C55E]/15 text-[#22C55E] text-[10px] font-semibold"
+                          >
+                            {row.sources_count} src
+                          </span>
+                        )}
+                      </div>
+                      <div className="text-[11px] text-[#737782] truncate max-w-[240px]">
                         {row.website || row.phone || row.address}
+                        {row.sources_list ? ` · [${row.sources_list}]` : ''}
                       </div>
                     </td>
                     <td className="py-3 pr-4 text-[#A1A5B0] whitespace-nowrap">{row.category}</td>

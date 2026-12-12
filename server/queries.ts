@@ -240,13 +240,27 @@ export function queryBusinesses(
         c.id AS crm_id,
         c.stage AS crm_stage,
         (SELECT COUNT(*) FROM website_audits wa WHERE wa.business_id = b.id) AS audits_count,
-        (SELECT COUNT(*) FROM ai_analyses aa WHERE aa.business_id = b.id) AS analyses_count
+        (SELECT COUNT(*) FROM ai_analyses aa WHERE aa.business_id = b.id) AS analyses_count,
+        (SELECT COUNT(*) FROM business_sources bs WHERE bs.business_id = b.id) AS sources_count,
+        (SELECT GROUP_CONCAT(DISTINCT bs.source) FROM business_sources bs WHERE bs.business_id = b.id) AS sources_list
       FROM businesses b
       LEFT JOIN crm_records c ON c.business_id = b.id
       ${whereClause}
       ORDER BY ${sortCol} ${sortDir}, b.id DESC
     `)
     .all(...params) as Array<Record<string, unknown>>;
+}
+
+export function getBusinessSources(db: DatabaseSync, businessId: number) {
+  return db
+    .prepare(`
+      SELECT id, business_id, source, source_record_id, source_url, seller_type, listing_type,
+             verification_status, discovered_at, last_seen_at
+      FROM business_sources
+      WHERE business_id = ?
+      ORDER BY last_seen_at DESC, id DESC
+    `)
+    .all(businessId);
 }
 
 export function queryMarketIntelligence(db: DatabaseSync) {

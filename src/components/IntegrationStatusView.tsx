@@ -1,9 +1,15 @@
 import React from 'react';
 import { AlertCircle, CheckCircle2, HelpCircle, RefreshCw, Terminal } from 'lucide-react';
-import type { IntegrationStatusPayload } from '../types/dashboard';
+import type {
+  EngineRuntimeDiagnostics,
+  EngineSourceAvailability,
+  IntegrationStatusPayload,
+} from '../types/dashboard';
 
 interface IntegrationStatusViewProps {
   status: IntegrationStatusPayload | null;
+  engineSources?: EngineSourceAvailability[];
+  engineDiagnostics?: EngineRuntimeDiagnostics | null;
   checking: boolean;
   onRecheck: () => Promise<void>;
   onOpenSettings: () => void;
@@ -11,6 +17,8 @@ interface IntegrationStatusViewProps {
 
 export const IntegrationStatusView: React.FC<IntegrationStatusViewProps> = ({
   status,
+  engineSources = [],
+  engineDiagnostics,
   checking,
   onRecheck,
   onOpenSettings,
@@ -21,7 +29,7 @@ export const IntegrationStatusView: React.FC<IntegrationStatusViewProps> = ({
         <div>
           <h1 className="font-display text-2xl font-semibold text-[#F4F4F5]">Integration Status</h1>
           <p className="text-xs text-[#8E929B] mt-1">
-            Реальная диагностика подключения Express, SQLite, GeoLeadScraper API, MCP, Chrome и расширения.
+            Реальная диагностика подключения Express, SQLite, Multi-Source Engine адаптеров, GeoLeadScraper и Runtime.
           </p>
         </div>
 
@@ -31,7 +39,7 @@ export const IntegrationStatusView: React.FC<IntegrationStatusViewProps> = ({
             onClick={onOpenSettings}
             className="h-9 px-3.5 rounded-lg bg-[#1A1B1F] border border-[#272930] hover:border-[#353842] text-xs font-medium text-[#E4E4E7]"
           >
-            GeoLeadScraper Settings
+            Settings &amp; Secrets
           </button>
           <button
             type="button"
@@ -48,7 +56,7 @@ export const IntegrationStatusView: React.FC<IntegrationStatusViewProps> = ({
       {status && (
         <div className="rounded-xl bg-[#1A1B1F] border border-[#25272D] p-4 flex flex-wrap items-center justify-between gap-3 text-xs">
           <div>
-            <span className="text-[#8E929B]">Target Backend URL: </span>
+            <span className="text-[#8E929B]">Target GeoLeadScraper URL: </span>
             <span className="font-mono text-[#E4E4E7]">{status.backendUrl}</span>
           </div>
           <div>
@@ -108,30 +116,50 @@ export const IntegrationStatusView: React.FC<IntegrationStatusViewProps> = ({
         })}
       </div>
 
-      {/* Setup guide */}
-      <section className="rounded-xl bg-[#1A1B1F] border border-[#25272D] p-5 space-y-2 text-xs">
-        <h2 className="font-display text-sm font-semibold text-[#F4F4F5]">
-          Как подключить GeoLeadScraper к LeadHunter
-        </h2>
-        <ol className="list-decimal list-inside space-y-1.5 text-[#A1A5B0]">
-          <li>
-            Запустите GeoLeadScraper API на порту <code className="text-[#E4E4E7]">5050</code>:{' '}
-            <code className="text-[#E4E4E7]">cd apps/api &amp;&amp; pnpm --filter mapscan_api start:dev</code>.
-          </li>
-          <li>
-            Соберите и загрузите Chrome-расширение GeoLeadScraper (<code className="text-[#E4E4E7]">apps/extension/dist</code>) через{' '}
-            <code className="text-[#E4E4E7]">chrome://extensions</code> (режим разработчика).
-          </li>
-          <li>
-            В окне расширения откройте <strong>Settings</strong> и задайте <strong>Backend URL</strong>:{' '}
-            <code className="text-[#E4E4E7]">http://localhost:5050</code>. Держите Chrome открытым.
-          </li>
-          <li>
-            Нажмите <strong>Recheck Connections</strong> выше — затем перейдите в{' '}
-            <strong>Search Companies</strong> и запустите сбор.
-          </li>
-        </ol>
-      </section>
+      {engineSources.length > 0 && (
+        <section className="space-y-3">
+          <h2 className="font-display text-base font-semibold text-[#F4F4F5]">
+            Multi-Source Engine Adapters
+          </h2>
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3.5">
+            {engineSources.map((src) => (
+              <div
+                key={src.source}
+                className="rounded-xl bg-[#1A1B1F] border border-[#25272D] p-4 space-y-2 text-xs"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-semibold text-[#F4F4F5]">{src.name}</span>
+                  <span
+                    className={`px-2 py-0.5 rounded text-[10px] font-semibold ${
+                      src.status === 'connected'
+                        ? 'bg-[#22C55E]/15 text-[#22C55E]'
+                        : src.status === 'disconnected'
+                          ? 'bg-[#EF4444]/15 text-[#EF4444]'
+                          : 'bg-[#F59E0B]/15 text-[#F59E0B]'
+                    }`}
+                  >
+                    {src.status === 'connected'
+                      ? 'Connected'
+                      : src.status === 'disconnected'
+                        ? 'Disconnected'
+                        : 'Not Verified'}
+                  </span>
+                </div>
+                <div className="text-[11px] text-[#8E929B]">{src.detail}</div>
+              </div>
+            ))}
+          </div>
+          {engineDiagnostics && (
+            <div className="rounded-xl bg-[#1A1B1F] border border-[#25272D] p-4 text-xs text-[#A1A5B0]">
+              Node {engineDiagnostics.nodeVersion} · Python 3:{' '}
+              {engineDiagnostics.python.available ? engineDiagnostics.python.version || 'yes' : 'no'} · Chromium:{' '}
+              {engineDiagnostics.chromium.available ? 'available' : 'not installed'} (
+              {engineDiagnostics.chromium.estimatedFootprintNote})
+            </div>
+          )}
+        </section>
+      )}
     </div>
   );
 };
+

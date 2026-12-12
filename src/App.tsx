@@ -16,7 +16,11 @@ import {
   WebsiteAuditView,
 } from './components/SecondaryViews';
 import { IntegrationStatusView } from './components/IntegrationStatusView';
-import { SearchCompaniesView, type SearchPrefill } from './components/SearchCompaniesView';
+import {
+  SearchCompaniesView,
+  type BatchCreateInput,
+  type SearchPrefill,
+} from './components/SearchCompaniesView';
 import { SearchHistoryView } from './components/SearchHistoryView';
 import { Sidebar } from './components/Sidebar';
 import { TopBar } from './components/TopBar';
@@ -26,11 +30,14 @@ import type {
   BusinessRecord,
   CrmRecord,
   DashboardPayload,
-  GeoPlatform,
+  EngineRuntimeDiagnostics,
+  EngineSourceAvailability,
+  EngineSourceJobRecord,
   IntegrationStatusPayload,
   NavSection,
   ReportRecord,
   SavedPreset,
+  SearchBatchRecord,
   SearchJobRecord,
   SettingsPayload,
   WebsiteAuditRecord,
@@ -95,7 +102,10 @@ export default function App() {
     categories: [],
   });
   const [searchJobs, setSearchJobs] = useState<SearchJobRecord[]>([]);
-  const [activeBatchId, setActiveBatchId] = useState<string | null>(null);
+  const [engineSources, setEngineSources] = useState<EngineSourceAvailability[]>([]);
+  const [engineDiagnostics, setEngineDiagnostics] = useState<EngineRuntimeDiagnostics | null>(null);
+  const [engineBatches, setEngineBatches] = useState<SearchBatchRecord[]>([]);
+  const [engineJobs, setEngineJobs] = useState<EngineSourceJobRecord[]>([]);
   const [integrationStatus, setIntegrationStatus] = useState<IntegrationStatusPayload | null>(null);
   const [checkingIntegrations, setCheckingIntegrations] = useState(false);
   const [searchPrefill, setSearchPrefill] = useState<SearchPrefill | null>(null);
@@ -119,12 +129,20 @@ export default function App() {
   const [editingBusiness, setEditingBusiness] = useState<BusinessRecord | null>(null);
   const [inspectedBusinessId, setInspectedBusinessId] = useState<number | null>(null);
 
-  const recheckIntegrations = useCallback(async () => {
+  const recheckIntegrations = useCallback(async (forceRefresh = false) => {
     setCheckingIntegrations(true);
     try {
-      const res = await fetch('/api/integrations/status');
-      if (res.ok) {
-        setIntegrationStatus(await res.json());
+      const [intRes, engRes] = await Promise.all([
+        fetch('/api/integrations/status'),
+        fetch(`/api/engine/sources${forceRefresh ? '?refresh=1' : ''}`),
+      ]);
+      if (intRes.ok) {
+        setIntegrationStatus(await intRes.json());
+      }
+      if (engRes.ok) {
+        const engData = await engRes.json();
+        setEngineSources(engData.sources ?? []);
+        setEngineDiagnostics(engData.diagnostics ?? null);
       }
     } finally {
       setCheckingIntegrations(false);
@@ -152,6 +170,7 @@ export default function App() {
         setRes,
         presetRes,
         jobsRes,
+        engineBatchesRes,
       ] = await Promise.all([
         fetch('/api/dashboard'),
         fetch(`/api/businesses?${params.toString()}`),
@@ -163,6 +182,7 @@ export default function App() {
         fetch('/api/settings'),
         fetch('/api/search/presets'),
         fetch('/api/search/jobs'),
+        fetch('/api/engine/batches'),
       ]);
 
       if (dashRes.ok) setDashboard(await dashRes.json());
@@ -196,6 +216,11 @@ export default function App() {
         const jData = await jobsRes.json();
         setSearchJobs(jData.jobs ?? []);
       }
+      if (engineBatchesRes.ok) {
+        const ebData = await engineBatchesRes.json();
+        setEngineBatches(ebData.batches ?? []);
+        setEngineJobs(ebData.jobs ?? []);
+      }
     } catch (err) {
       setFeedback({
         type: 'error',
@@ -220,41 +245,80 @@ export default function App() {
     }
   }, [activeSection, integrationStatus, recheckIntegrations]);
 
-  const hasActiveJobs = searchJobs.some((j) =>
-    [
-      'initializing',
-      'connecting',
-      'waiting_extension',
-      'collecting',
-      'enriching',
-      'importing',
-      'post_processing',
-    ].includes(j.status),
-  );
+  const hasActiveJobs =
+    searchJobs.some((j) =>
+      [
+        'initializing',
+        'connecting',
+        'waiting_extension',
+        'collecting',
+        'enriching',
+        'importing',
+        'post_processing',
+      ].includes(j.status),
+    ) ||
+    engineBatches.some((b) => b.status === 'running') ||
+    engineJobs.some((j) =>
+      ['queued', 'initializing', 'connecting', 'collecting', 'importing', 'post_processing'].includes(
+        j.status,
+      ),
+    );
 
   useEffect(() => {
     if (!hasActiveJobs) return;
     const timer = setInterval(async () => {
       try {
-        const res = await fetch('/api/search/jobs');
-        if (!res.ok) return;
-        const data = (await res.json()) as { jobs: SearchJobRecord[] };
-        const nextJobs = data.jobs ?? [];
-        setSearchJobs(nextJobs);
-        const stillRunning = nextJobs.some((j) =>
-          [
-            'initializing',
-            'connecting',
-            'waiting_extension',
-            'collecting',
-            'enriching',
-            'importing',
-            'post_processing',
-          ].includes(j.status),
-        );
+        const [legacyRes, engineRes] = await Promise.all([
+          fetch('/api/search/jobs'),
+          fetch('/api/engine/batches'),
+        ]);
+        let stillRunning = false;
+
+        if (legacyRes.ok) {
+          const data = (await legacyRes.json()) as { jobs: SearchJobRecord[] };
+          const nextJobs = data.jobs ?? [];
+          setSearchJobs(nextJobs);
+          if (
+            nextJobs.some((j) =>
+              [
+                'initializing',
+                'connecting',
+                'waiting_extension',
+                'collecting',
+                'enriching',
+                'importing',
+                'post_processing',
+              ].includes(j.status),
+            )
+          ) {
+            stillRunning = true;
+          }
+        }
+
+        if (engineRes.ok) {
+          const engData = (await engineRes.json()) as {
+            batches: SearchBatchRecord[];
+            jobs: EngineSourceJobRecord[];
+          };
+          const nextBatches = engData.batches ?? [];
+          const nextEngJobs = engData.jobs ?? [];
+          setEngineBatches(nextBatches);
+          setEngineJobs(nextEngJobs);
+          if (
+            nextBatches.some((b) => b.status === 'running') ||
+            nextEngJobs.some((j) =>
+              ['queued', 'initializing', 'connecting', 'collecting', 'importing', 'post_processing'].includes(
+                j.status,
+              ),
+            )
+          ) {
+            stillRunning = true;
+          }
+        }
+
         if (!stillRunning) {
           await loadAll();
-          await recheckIntegrations();
+          await recheckIntegrations(false);
         }
       } catch {
         // ignore transient poll error
@@ -470,39 +534,43 @@ export default function App() {
     await recheckIntegrations();
   };
 
-  const handleStartScraping = async (payload: {
-    city: string;
-    categories: string[];
-    platform: GeoPlatform;
-    limit: number | null;
-    customQuery?: string;
-    options: {
-      enrichMissingContacts: boolean;
-      runWebsiteAudit: boolean;
-      runAiAnalysis: boolean;
-      updateLeadScores: boolean;
-    };
-  }) => {
-    const res = await fetch('/api/search/jobs', {
+  const handleCreateBatch = async (payload: BatchCreateInput) => {
+    const res = await fetch('/api/engine/batches', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     });
     const data = await res.json();
     if (!res.ok) {
-      throw new Error(data.error || 'Failed to start GeoLeadScraper job.');
+      throw new Error(data.error || 'Failed to launch Multi-Source Search Engine batch.');
     }
-    setActiveBatchId(data.batchId);
-    const createdJobs = (data.jobs ?? []) as SearchJobRecord[];
-    setSearchJobs((prev) => [...createdJobs, ...prev.filter((j) => !createdJobs.some((c) => c.id === j.id))]);
+    const ebRes = await fetch('/api/engine/batches');
+    if (ebRes.ok) {
+      const ebData = await ebRes.json();
+      setEngineBatches(ebData.batches ?? []);
+      setEngineJobs(ebData.jobs ?? []);
+    }
+    return data as { batchId: string; totalJobs: number };
   };
 
-  const handleStopWaiting = async (jobId: number) => {
-    const res = await fetch(`/api/search/jobs/${jobId}/stop`, { method: 'POST' });
-    if (res.ok) {
-      const data = await res.json();
-      setSearchJobs((prev) => prev.map((j) => (j.id === jobId ? data.job : j)));
-    }
+  const handlePauseBatch = async (batchId: string) => {
+    await fetch(`/api/engine/batches/${batchId}/pause`, { method: 'POST' });
+    await loadAll();
+  };
+
+  const handleResumeBatch = async (batchId: string) => {
+    await fetch(`/api/engine/batches/${batchId}/resume`, { method: 'POST' });
+    await loadAll();
+  };
+
+  const handleCancelBatch = async (batchId: string) => {
+    await fetch(`/api/engine/batches/${batchId}/cancel`, { method: 'POST' });
+    await loadAll();
+  };
+
+  const handleRetryBatch = async (batchId: string) => {
+    await fetch(`/api/engine/batches/${batchId}/retry`, { method: 'POST' });
+    await loadAll();
   };
 
   const handleSavePreset = async (kind: 'region' | 'category', label: string) => {
@@ -548,9 +616,6 @@ export default function App() {
   };
 
   const inspectedBusiness = businesses.find((b) => b.id === inspectedBusinessId) ?? null;
-  const activeBatchJobs = activeBatchId
-    ? searchJobs.filter((j) => j.batch_id === activeBatchId)
-    : searchJobs.slice(0, 3);
 
   return (
     <div className="min-h-screen bg-[#111214] text-[#F4F4F5] flex">
@@ -561,7 +626,7 @@ export default function App() {
         totalCompanies={dashboard.kpis.totalCompanies}
         auditedCount={dashboard.kpis.auditedCount}
         crmCount={dashboard.kpis.crmCount}
-        searchJobsCount={searchJobs.length}
+        searchJobsCount={searchJobs.length + engineJobs.length}
         mobileOpen={mobileMenuOpen}
         onCloseMobile={() => setMobileMenuOpen(false)}
       />
@@ -725,15 +790,21 @@ export default function App() {
               {activeSection === 'search-companies' && (
                 <SearchCompaniesView
                   presets={searchPresets}
-                  integrationStatus={integrationStatus}
-                  activeJobs={activeBatchJobs}
+                  engineSources={engineSources}
+                  engineDiagnostics={engineDiagnostics}
+                  batches={engineBatches}
+                  engineJobs={engineJobs}
                   prefill={searchPrefill}
                   onClearPrefill={() => setSearchPrefill(null)}
-                  onStartScraping={handleStartScraping}
-                  onStopWaiting={handleStopWaiting}
+                  onCreateBatch={handleCreateBatch}
+                  onPauseBatch={handlePauseBatch}
+                  onResumeBatch={handleResumeBatch}
+                  onCancelBatch={handleCancelBatch}
+                  onRetryBatch={handleRetryBatch}
+                  onRefreshSources={(forceRefresh) => recheckIntegrations(Boolean(forceRefresh))}
                   onSavePreset={handleSavePreset}
                   onDeletePreset={handleDeletePreset}
-                  onOpenIntegrationStatus={() => setActiveSection('integration-status')}
+                  onChatArchiveImported={loadAll}
                   onOpenLeads={() => setActiveSection('leads')}
                 />
               )}
@@ -752,8 +823,10 @@ export default function App() {
               {activeSection === 'integration-status' && (
                 <IntegrationStatusView
                   status={integrationStatus}
+                  engineSources={engineSources}
+                  engineDiagnostics={engineDiagnostics}
                   checking={checkingIntegrations}
-                  onRecheck={recheckIntegrations}
+                  onRecheck={() => recheckIntegrations(true)}
                   onOpenSettings={() => setActiveSection('settings')}
                 />
               )}
@@ -850,6 +923,7 @@ export default function App() {
               {activeSection === 'settings' && (
                 <SettingsView
                   settings={settings}
+                  engineDiagnostics={engineDiagnostics}
                   onSaveSettings={handleSaveSettings}
                   onTestApi={handleTestApi}
                 />

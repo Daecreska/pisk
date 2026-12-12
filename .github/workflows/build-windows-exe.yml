@@ -1,0 +1,66 @@
+name: Build Windows EXE
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+      - master
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: TypeScript lint check
+        run: npm run lint
+
+      - name: Run backend tests
+        run: npx tsx --test src/utils/backend.test.ts
+
+      - name: Build frontend and bundled server
+        run: npm run build:desktop
+
+      - name: Smoke-test bundled server inside Windows Electron binary
+        env:
+          ELECTRON_RUN_AS_NODE: '1'
+        run: .\node_modules\electron\dist\electron.exe electron\smoke-check.mjs
+
+      - name: Build Windows NSIS installer and Portable EXE
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        run: npx electron-builder --win --x64 --config electron-builder.yml --publish never
+
+      - name: List generated EXE files
+        run: Get-ChildItem -Path release -Filter *.exe | Select-Object Name, Length
+
+      - name: Upload Windows EXE artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: LeadHunter-Windows-x64
+          path: |
+            release/*.exe
+          if-no-files-found: error
+
+      - name: Attach EXE files to GitHub Release (on version tags)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            release/*.exe

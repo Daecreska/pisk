@@ -11,7 +11,7 @@ import {
   type AiProvider,
 } from './server/aiAnalyzer.ts';
 import { runRealWebsiteAudit, validatePublicHttpUrl } from './server/auditor.ts';
-import { getDb } from './server/db.ts';
+import { closeDb, getDb } from './server/db.ts';
 import { buildImportPreview, commitImportToSqlite, type CanonicalField } from './server/importer.ts';
 import {
   checkIntegrationStatus,
@@ -1056,7 +1056,9 @@ export async function startServer(options?: { port?: number; host?: string }) {
   const boundPort = typeof addr === 'object' && addr ? addr.port : port;
   const shutdown = () => {
     multiEngine.shutdown();
+    server.closeAllConnections?.();
     server.close();
+    closeDb();
   };
 
   return { app, server, port: boundPort, shutdown };

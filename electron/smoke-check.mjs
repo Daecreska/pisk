@@ -29,6 +29,10 @@ try {
   handle.shutdown();
   console.log(`Electron desktop smoke check OK (Node ${process.versions.node}, port ${handle.port})`);
 } finally {
-  fs.rmSync(tmpDir, { recursive: true, force: true });
+  try {
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  } catch (cleanupErr) {
+    console.warn('Smoke check temp cleanup warning:', cleanupErr instanceof Error ? cleanupErr.message : cleanupErr);
+  }
 }
 process.exit(0);

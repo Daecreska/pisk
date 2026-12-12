@@ -38,9 +38,7 @@ jobs:
         run: npm run build:desktop
 
       - name: Smoke-test bundled server inside Windows Electron binary
-        env:
-          ELECTRON_RUN_AS_NODE: '1'
-        run: .\node_modules\electron\dist\electron.exe electron\smoke-check.mjs
+        run: node electron/run-smoke.cjs
 
       - name: Build Windows NSIS installer and Portable EXE
         env:

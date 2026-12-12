@@ -6,6 +6,7 @@ import { AvitoAdapter } from './adapters/avitoAdapter.ts';
 import { buildUnifiedQuery, terminateAllWorkerProcesses } from './adapters/baseAdapter.ts';
 import { ChatImportAdapter } from './adapters/chatImportAdapter.ts';
 import { GoogleMapsAdapter } from './adapters/googleMapsAdapter.ts';
+import { OpenStreetMapAdapter } from './adapters/openStreetMapAdapter.ts';
 import { TwoGisAdapter } from './adapters/twoGisAdapter.ts';
 import { VKAdapter } from './adapters/vkAdapter.ts';
 import { YandexMapsAdapter } from './adapters/yandexMapsAdapter.ts';
@@ -31,6 +32,7 @@ export class MultiSourceEngine {
   constructor(db: DatabaseSync) {
     this.db = db;
     this.adapters = new Map<SourceId, SourceAdapter>([
+      ['openstreetmap', new OpenStreetMapAdapter(db)],
       ['google_maps', new GoogleMapsAdapter(db)],
       ['2gis', new TwoGisAdapter(db)],
       ['yandex_maps', new YandexMapsAdapter(db)],

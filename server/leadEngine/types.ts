@@ -1,4 +1,5 @@
 export type SourceId =
+  | 'openstreetmap'
   | 'google_maps'
   | '2gis'
   | 'yandex_maps'

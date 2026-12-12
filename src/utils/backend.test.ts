@@ -393,6 +393,7 @@ import { mergeAndImportLeads } from '../../server/leadEngine/deduplicator';
 import { parseChatArchiveContent } from '../../server/leadEngine/adapters/chatImportAdapter';
 import { classifyAvitoSeller } from '../../server/leadEngine/adapters/avitoAdapter';
 import { MultiSourceEngine } from '../../server/leadEngine/queueManager';
+import { identifyBrowserName } from '../../server/leadEngine/runtimeDiagnostics';
 import type { LeadRecord } from '../../server/leadEngine/types';
 
 function makeLead(overrides: Partial<LeadRecord>): LeadRecord {
@@ -573,10 +574,13 @@ test(
       await engine.initialize();
 
       const { sources } = await engine.getAllSourcesStatus(true);
-      assert.equal(sources.length, 6);
+      assert.equal(sources.length, 7);
+      assert.equal(sources.find((s) => s.source === 'openstreetmap')?.status, 'connected');
       assert.equal(sources.find((s) => s.source === 'vk')?.status, 'not_verified');
       assert.equal(sources.find((s) => s.source === 'yandex_maps')?.status, 'not_verified');
       assert.equal(sources.find((s) => s.source === 'chat_import')?.status, 'connected');
+      assert.equal(identifyBrowserName('C:\\Program Files\\BraveSoftware\\Brave-Browser\\Application\\brave.exe'), 'Brave');
+      assert.equal(identifyBrowserName('C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe'), 'Google Chrome');
 
       const { batchId, totalJobs } = engine.createBatch({
         countries: ['Belarus'],

@@ -73,6 +73,14 @@ async function checkPythonModule(pythonBin: string, modName: string): Promise<bo
   }
 }
 
+export function identifyBrowserName(executablePath: string): string {
+  const lower = executablePath.toLowerCase();
+  if (lower.includes('brave')) return 'Brave';
+  if (lower.includes('msedge') || lower.includes('edge')) return 'Microsoft Edge';
+  if (lower.includes('chrome')) return 'Google Chrome';
+  return 'Chromium';
+}
+
 export async function detectChromiumBinary(): Promise<string | null> {
   const envPath = process.env.CHROME_PATH || process.env.PUPPETEER_EXECUTABLE_PATH;
   if (envPath && fs.existsSync(envPath)) return envPath;
@@ -81,12 +89,20 @@ export async function detectChromiumBinary(): Promise<string | null> {
   const fixed = [
     '/usr/bin/google-chrome',
     '/usr/bin/google-chrome-stable',
+    '/usr/bin/brave-browser',
+    '/usr/bin/brave',
     '/usr/bin/chromium',
     '/usr/bin/chromium-browser',
     '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+    '/Applications/Brave Browser.app/Contents/MacOS/Brave Browser',
+    'C:\\Program Files\\BraveSoftware\\Brave-Browser\\Application\\brave.exe',
+    'C:\\Program Files (x86)\\BraveSoftware\\Brave-Browser\\Application\\brave.exe',
+    localAppData ? path.join(localAppData, 'BraveSoftware', 'Brave-Browser', 'Application', 'brave.exe') : '',
     'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
     'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
     localAppData ? path.join(localAppData, 'Google', 'Chrome', 'Application', 'chrome.exe') : '',
+    'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
+    'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe',
   ].filter(Boolean);
   for (const p of fixed) {
     if (fs.existsSync(p)) return p;
@@ -95,8 +111,8 @@ export async function detectChromiumBinary(): Promise<string | null> {
   const lookupCmd = process.platform === 'win32' ? 'where' : 'which';
   const bins =
     process.platform === 'win32'
-      ? ['chrome.exe', 'msedge.exe']
-      : ['google-chrome', 'google-chrome-stable', 'chromium', 'chromium-browser'];
+      ? ['brave.exe', 'chrome.exe', 'msedge.exe']
+      : ['brave-browser', 'brave', 'google-chrome', 'google-chrome-stable', 'chromium', 'chromium-browser'];
   for (const bin of bins) {
     try {
       const { stdout } = await execFileAsync(lookupCmd, [bin], { timeout: 1500 });

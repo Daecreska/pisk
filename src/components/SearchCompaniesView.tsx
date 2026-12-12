@@ -61,6 +61,7 @@ export const DEFAULT_BUSINESS_CATEGORIES = [
 ] as const;
 
 export const ACTIVE_SEARCH_SOURCES: Array<{ id: Exclude<SourceId, 'chat_import'>; label: string; short: string }> = [
+  { id: 'openstreetmap', label: 'OpenStreetMap', short: 'Zero-Config (без ключей)' },
   { id: 'google_maps', label: 'Google Maps', short: 'Places / Maps' },
   { id: '2gis', label: '2GIS', short: 'Catalog / Geo' },
   { id: 'yandex_maps', label: 'Yandex Maps', short: 'Geosearch' },
@@ -202,7 +203,7 @@ export const SearchCompaniesView: React.FC<SearchCompaniesViewProps> = ({
   const [quickCity, setQuickCity] = useState(prefill?.city ?? '');
   const [quickCountry, setQuickCountry] = useState('');
   const [quickCategories, setQuickCategories] = useState<string[]>(prefill?.categories ?? []);
-  const [quickSources, setQuickSources] = useState<SourceId[]>(['google_maps', '2gis']);
+  const [quickSources, setQuickSources] = useState<SourceId[]>(['openstreetmap']);
   const [quickLimit, setQuickLimit] = useState<number>(prefill?.limit ?? 30);
 
   // Batch search state
@@ -211,7 +212,7 @@ export const SearchCompaniesView: React.FC<SearchCompaniesViewProps> = ({
   const [batchCities, setBatchCities] = useState<string[]>(['Гомель', 'Минск']);
   const [batchCityInput, setBatchCityInput] = useState('');
   const [batchCategories, setBatchCategories] = useState<string[]>(['Барбершопы']);
-  const [batchSources, setBatchSources] = useState<SourceId[]>(['google_maps', '2gis', 'yandex_maps']);
+  const [batchSources, setBatchSources] = useState<SourceId[]>(['openstreetmap']);
   const [batchPerSourceLimit, setBatchPerSourceLimit] = useState<number>(30);
   const [batchTotalLimit, setBatchTotalLimit] = useState<string>('');
   const [batchConcurrency, setBatchConcurrency] = useState<number>(2);

@@ -1,7 +1,5 @@
-import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { promisify } from 'node:util';
 import type { DatabaseSync } from 'node:sqlite';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
@@ -13,9 +11,8 @@ import {
 } from './aiAnalyzer.ts';
 import { runRealWebsiteAudit, validatePublicHttpUrl } from './auditor.ts';
 import { importGeoLeadScraperRecords } from './importer.ts';
+import { detectChromiumBinary, identifyBrowserName } from './leadEngine/runtimeDiagnostics.ts';
 import { getSetting } from './queries.ts';
-
-const execFileAsync = promisify(execFile);
 
 export type GeoPlatform = 'google_maps' | 'yandex_maps' | 'gis';
 
@@ -201,34 +198,7 @@ async function withMcpClient<T>(
   }
 }
 
-async function detectChromeExecutable(): Promise<string | null> {
-  const envPath = process.env.CHROME_PATH || process.env.PUPPETEER_EXECUTABLE_PATH;
-  if (envPath && fs.existsSync(envPath)) {
-    return envPath;
-  }
 
-  const fixedCandidates = [
-    '/usr/bin/google-chrome',
-    '/usr/bin/google-chrome-stable',
-    '/usr/bin/chromium',
-    '/usr/bin/chromium-browser',
-    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-  ];
-  for (const candidate of fixedCandidates) {
-    if (fs.existsSync(candidate)) return candidate;
-  }
-
-  for (const bin of ['google-chrome', 'google-chrome-stable', 'chromium', 'chromium-browser']) {
-    try {
-      const { stdout } = await execFileAsync('which', [bin], { timeout: 1500 });
-      const resolved = stdout.trim();
-      if (resolved) return resolved;
-    } catch {
-      // ignore missing binary
-    }
-  }
-  return null;
-}
 
 export async function checkIntegrationStatus(
   db: DatabaseSync,
@@ -308,12 +278,12 @@ export async function checkIntegrationStatus(
   } catch (err) {
     components.push({
       id: 'geoleadscraper_backend',
-      name: 'GeoLeadScraper backend',
+      name: 'GeoLeadScraper backend (опционально)',
       status: 'disconnected',
-      detail: `Unreachable at ${backendUrl}: ${err instanceof Error ? err.message : 'connection refused'}`,
+      detail: `Внешний мост ${backendUrl} не запущен. Он не обязателен — OpenStreetMap (Zero-Config) и API-адаптеры работают сразу без него.`,
       checkedAt,
       instructions:
-        'Запустите GeoLeadScraper backend на localhost:5050 (pnpm --filter mapscan_api start:dev или docker compose up в apps/api).',
+        'Нужен только если вы хотите собирать карты через расширение браузера вместо встроенного OpenStreetMap или API-ключей.',
     });
   }
 
@@ -349,8 +319,8 @@ export async function checkIntegrationStatus(
     });
   }
 
-  // 5. Chrome browser check
-  const chromeExec = await detectChromeExecutable();
+  // 5. Chromium-based browser check (Brave, Chrome, Edge, Chromium)
+  const chromeExec = await detectChromiumBinary();
   if (backendUp) {
     try {
       const jobsRes = await fetchJsonWithTimeout<
@@ -372,30 +342,31 @@ export async function checkIntegrationStatus(
   );
 
   if (chromeExec) {
+    const browserName = identifyBrowserName(chromeExec);
     components.push({
       id: 'chrome',
-      name: 'Chrome',
+      name: `Browser (${browserName})`,
       status: 'connected',
-      detail: `Chrome executable found (${chromeExec})`,
+      detail: `${browserName} найден (${chromeExec})`,
       checkedAt,
     });
   } else if (activeOrRecentClaimed) {
     components.push({
       id: 'chrome',
-      name: 'Chrome',
+      name: 'Browser (Chrome / Brave / Edge)',
       status: 'connected',
-      detail: 'External Chrome instance observed claiming GeoLeadScraper jobs',
+      detail: 'External Chromium browser observed claiming GeoLeadScraper jobs',
       checkedAt,
     });
   } else {
     components.push({
       id: 'chrome',
-      name: 'Chrome',
+      name: 'Browser (Chrome / Brave / Edge)',
       status: 'disconnected',
-      detail: 'Google Chrome / Chromium desktop binary not detected on server host',
+      detail: 'Локальный Chrome, Brave или Edge не обнаружен на этом хосте (для встроенного поиска браузер не нужен).',
       checkedAt,
       instructions:
-        'Откройте Google Chrome на вашей рабочей машине с установленным расширением GeoLeadScraper.',
+        'Для встроенного OpenStreetMap и REST API браузер не требуется. В Windows-версии Brave / Chrome / Edge определяются автоматически.',
     });
   }
 

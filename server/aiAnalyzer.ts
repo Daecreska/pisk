@@ -97,6 +97,11 @@ const FALLBACK_MODELS: Record<ConcreteAiProvider, Array<{ id: string; label: str
 const providerCooldownUntil = new Map<ConcreteAiProvider, number>();
 const modelCache = new Map<ConcreteAiProvider, { fetchedAt: number; models: Array<{ id: string; label: string }> }>();
 
+export function resetProviderState(): void {
+  providerCooldownUntil.clear();
+  modelCache.clear();
+}
+
 const ProblemSchema = z.object({
   title: z.string().trim().min(1),
   evidence: z.string().trim().min(1),
@@ -152,16 +157,16 @@ export function getProviderAvailability(db?: DatabaseSync): {
   const openrouterKey = db
     ? getSecret(db, 'OPENROUTER_API_KEY')
     : process.env.OPENROUTER_API_KEY?.trim() || null;
-  const ollamaUrl =
-    (db ? getSecret(db, 'OLLAMA_BASE_URL') : process.env.OLLAMA_BASE_URL?.trim()) ||
-    'http://localhost:11434';
+  const explicitOllamaUrl = db
+    ? getSecret(db, 'OLLAMA_BASE_URL')
+    : process.env.OLLAMA_BASE_URL?.trim() || null;
 
   return {
     geminiConfigured: Boolean(gemKey && gemKey !== 'MY_GEMINI_API_KEY'),
     groqConfigured: Boolean(groqKey),
     openrouterConfigured: Boolean(openrouterKey),
-    ollamaConfigured: Boolean(ollamaUrl),
-    ollamaBaseUrl: ollamaUrl,
+    ollamaConfigured: Boolean(explicitOllamaUrl),
+    ollamaBaseUrl: explicitOllamaUrl || 'http://localhost:11434',
   };
 }
 
@@ -514,7 +519,7 @@ async function executeWithFailover(
   if (avail.geminiConfigured) configuredList.push('gemini');
   if (avail.groqConfigured) configuredList.push('groq');
   if (avail.openrouterConfigured) configuredList.push('openrouter');
-  if (db && getSecret(db, 'OLLAMA_BASE_URL')) configuredList.push('ollama');
+  if (avail.ollamaConfigured) configuredList.push('ollama');
 
   if (requestedProvider !== 'auto') {
     const model =
@@ -618,7 +623,7 @@ export async function runRealAiAnalysis(
     !avail.geminiConfigured &&
     !avail.groqConfigured &&
     !avail.openrouterConfigured &&
-    !getSecret(db, 'OLLAMA_BASE_URL')
+    !avail.ollamaConfigured
   ) {
     throw new AiServiceError(
       400,

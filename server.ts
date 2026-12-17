@@ -10,6 +10,7 @@ import {
   generateWebsiteConcept,
   getProviderAvailability,
   listProviderModels,
+  resetProviderState,
   runRealAiAnalysis,
   testAiProviderConnection,
   type AiProvider,
@@ -55,6 +56,8 @@ import {
   listSecretsStatus,
   loadEnvFiles,
   setEncryptedSecret,
+  verifySecretConnection,
+  type SupportedSecretKey,
 } from './server/secrets.ts';
 import {
   enqueuePipelineForBusinesses,
@@ -776,12 +779,15 @@ export async function startServer(
           updated_at = excluded.updated_at
       `).run(businessId, stage, notes, offerText, followUp, now);
 
-      db.prepare(`
-        INSERT INTO crm_interactions (business_id, channel, direction, summary, outcome, created_at)
-        VALUES (?, 'crm', 'internal', ?, ?, ?)
-      `).run(businessId, `Добавлен / обновлён этап: ${stage}`, notes || 'CRM entry updated', now);
+      const saved = db.prepare('SELECT * FROM crm_records WHERE business_id = ?').get(businessId) as
+        | { id: number }
+        | undefined;
 
-      const saved = db.prepare('SELECT * FROM crm_records WHERE business_id = ?').get(businessId);
+      db.prepare(`
+        INSERT INTO crm_interactions (crm_id, business_id, channel, direction, summary, outcome, created_at)
+        VALUES (?, ?, 'crm', 'internal', ?, ?, ?)
+      `).run(saved?.id ?? null, businessId, `Добавлен / обновлён этап: ${stage}`, notes || 'CRM entry updated', now);
+
       res.status(201).json({ record: saved });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to save CRM record' });
@@ -820,9 +826,10 @@ export async function startServer(
 
       if (stage !== String(existing.stage)) {
         db.prepare(`
-          INSERT INTO crm_interactions (business_id, channel, direction, summary, outcome, created_at)
-          VALUES (?, 'crm', 'internal', ?, ?, ?)
+          INSERT INTO crm_interactions (crm_id, business_id, channel, direction, summary, outcome, created_at)
+          VALUES (?, ?, 'crm', 'internal', ?, ?, ?)
         `).run(
+          id,
           Number(existing.business_id),
           `Смена этапа: ${String(existing.stage)} → ${stage}`,
           notes || '',
@@ -877,10 +884,10 @@ export async function startServer(
       const now = new Date().toISOString();
       const info = db
         .prepare(`
-          INSERT INTO crm_interactions (business_id, channel, direction, summary, outcome, created_at)
-          VALUES (?, ?, ?, ?, ?, ?)
+          INSERT INTO crm_interactions (crm_id, business_id, channel, direction, summary, outcome, created_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?)
         `)
-        .run(crm.business_id, channel, direction, summary, outcome, now);
+        .run(id, crm.business_id, channel, direction, summary, outcome, now);
 
       db.prepare('UPDATE crm_records SET updated_at = ? WHERE id = ?').run(now, id);
       const created = db
@@ -1484,20 +1491,33 @@ export async function startServer(
     }
   });
 
-  app.put('/api/settings/secrets', (req, res) => {
+  app.put('/api/settings/secrets', async (req, res) => {
     try {
       const body = req.body as { secrets?: Record<string, string> };
       const updates = body?.secrets && typeof body.secrets === 'object' ? body.secrets : {};
+      const verifiedEntries: Array<[SupportedSecretKey, string]> = [];
+
       for (const [keyName, value] of Object.entries(updates)) {
         if (!isSupportedSecretKey(keyName) || typeof value !== 'string') continue;
         const trimmed = value.trim();
         if (!trimmed) continue;
-        setEncryptedSecret(db, keyName, trimmed);
+        const verifiedClean = await verifySecretConnection(keyName, trimmed);
+        verifiedEntries.push([keyName, verifiedClean]);
       }
-      logActivity(db, 'info', 'security', 'Encrypted secrets updated via Settings UI');
+
+      if (verifiedEntries.length === 0) {
+        res.status(400).json({ error: 'Укажите хотя бы один корректный ключ для сохранения.' });
+        return;
+      }
+
+      for (const [keyName, verifiedClean] of verifiedEntries) {
+        setEncryptedSecret(db, keyName, verifiedClean);
+      }
+      resetProviderState();
+      logActivity(db, 'info', 'security', 'Verified and encrypted secrets updated via Settings UI');
       res.json({ secrets: listSecretsStatus(db), providers: getProviderAvailability(db) });
     } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to save secrets' });
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to validate or save secrets' });
     }
   });
 
@@ -1509,6 +1529,7 @@ export async function startServer(
         return;
       }
       deleteEncryptedSecret(db, keyName);
+      resetProviderState();
       res.json({ secrets: listSecretsStatus(db), providers: getProviderAvailability(db) });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to delete secret' });
@@ -1659,6 +1680,10 @@ export async function startServer(
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Integrity check failed' });
     }
+  });
+
+  app.all('/api/*', (_req, res) => {
+    res.status(404).json({ error: 'API route not found.' });
   });
 
   // Vite middleware in dev or static dist in production

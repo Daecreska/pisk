@@ -1158,6 +1158,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
   const [saving, setSaving] = useState(false);
   const [savedMsg, setSavedMsg] = useState('');
+  const [settingsError, setSettingsError] = useState('');
   const [testResult, setTestResult] = useState<{ ok: boolean; text: string } | null>(null);
   const [testingProvider, setTestingProvider] = useState<string | null>(null);
   const [integrityResult, setIntegrityResult] = useState<{
@@ -1224,6 +1225,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const handleSave = async (recalcAfter = false) => {
     setSaving(true);
     setSavedMsg('');
+    setSettingsError('');
     try {
       await onSaveSettings({
         workspaceName,
@@ -1242,6 +1244,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         await onRecalculateAll();
       }
       setSavedMsg(recalcAfter ? 'Настройки сохранены и все скоры пересчитаны' : 'Настройки сохранены в SQLite');
+    } catch (err) {
+      setSettingsError(err instanceof Error ? err.message : 'Не удалось сохранить настройки.');
     } finally {
       setSaving(false);
     }
@@ -1250,39 +1254,80 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const handleSaveSecrets = async () => {
     const payload: Record<string, string> = {};
     for (const [k, v] of Object.entries(secretDrafts)) {
-      if (v.trim()) payload[k] = v.trim();
+      const trimmed = v.trim();
+      if (!trimmed) continue;
+      if (k === 'OLLAMA_BASE_URL' || k === 'OUTBOUND_WEBHOOK_URL') {
+        try {
+          const parsed = new URL(trimmed);
+          if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+            setSavedMsg('');
+            setSettingsError(`${k}: допустимы только протоколы http:// и https://.`);
+            return;
+          }
+        } catch {
+          setSavedMsg('');
+          setSettingsError(`${k}: введите корректный URL (например https://...).`);
+          return;
+        }
+      } else if (/[^\x21-\x7E]/.test(trimmed)) {
+        setSavedMsg('');
+        setSettingsError(
+          `${k}: ключ должен содержать только латинские/ASCII символы без пробелов и кириллицы.`,
+        );
+        return;
+      }
+      payload[k] = trimmed;
     }
     if (Object.keys(payload).length === 0) return;
 
     setSavingSecrets(true);
     setSavedMsg('');
+    setSettingsError('');
     try {
       const res = await fetch('/api/settings/secrets', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ secrets: payload }),
       });
-      const data = await res.json();
-      if (res.ok) {
-        setSecretsStatus(data.secrets ?? []);
-        setSecretDrafts({});
-        setSavedMsg('Ключи зашифрованы (AES-256-GCM) и сохранены на сервере');
-        await onSaveSettings({});
+      const data = (await res.json().catch(() => ({}))) as {
+        secrets?: SecretStatusItem[];
+        error?: string;
+      };
+      if (!res.ok) {
+        setSettingsError(data.error || 'Не удалось проверить или сохранить API-ключи.');
+        return;
       }
+      setSecretsStatus(data.secrets ?? []);
+      setSecretDrafts({});
+      setSavedMsg('Ключи проверены, зашифрованы (AES-256-GCM) и сохранены на сервере');
+      await onSaveSettings({});
+    } catch (err) {
+      setSettingsError(err instanceof Error ? err.message : 'Ошибка сети при сохранении ключей.');
     } finally {
       setSavingSecrets(false);
     }
   };
 
   const handleClearSecret = async (keyName: string) => {
-    const res = await fetch(`/api/settings/secrets/${encodeURIComponent(keyName)}`, {
-      method: 'DELETE',
-    });
-    if (res.ok) {
-      const data = await res.json();
+    setSavedMsg('');
+    setSettingsError('');
+    try {
+      const res = await fetch(`/api/settings/secrets/${encodeURIComponent(keyName)}`, {
+        method: 'DELETE',
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        secrets?: SecretStatusItem[];
+        error?: string;
+      };
+      if (!res.ok) {
+        setSettingsError(data.error || `Не удалось удалить ключ ${keyName}.`);
+        return;
+      }
       setSecretsStatus(data.secrets ?? []);
       setSavedMsg(`Ключ ${keyName} удалён из зашифрованного хранилища`);
       await onSaveSettings({});
+    } catch (err) {
+      setSettingsError(err instanceof Error ? err.message : `Ошибка при удалении ключа ${keyName}.`);
     }
   };
 
@@ -1361,8 +1406,21 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       </div>
 
       {savedMsg && (
-        <div className="rounded-lg bg-[#22C55E]/10 border border-[#22C55E]/30 px-3.5 py-2 text-xs text-[#22C55E]">
+        <div
+          role="status"
+          className="rounded-lg bg-[#22C55E]/10 border border-[#22C55E]/30 px-3.5 py-2 text-xs text-[#22C55E]"
+        >
           {savedMsg}
+        </div>
+      )}
+
+      {settingsError && (
+        <div
+          role="alert"
+          className="rounded-lg bg-[#EF4444]/10 border border-[#EF4444]/30 px-3.5 py-2.5 text-xs text-[#EF4444] flex items-center gap-2"
+        >
+          <AlertCircle className="w-4 h-4 shrink-0" />
+          <span>{settingsError}</span>
         </div>
       )}
 

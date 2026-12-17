@@ -556,8 +556,9 @@ export default function App() {
     });
     const data = await res.json();
     if (!res.ok) {
-      setFeedback({ type: 'error', message: data.error || 'Failed to save settings.' });
-      return;
+      const msg = data.error || 'Failed to save settings.';
+      setFeedback({ type: 'error', message: msg });
+      throw new Error(msg);
     }
     setSettings(data);
     await recheckIntegrations();

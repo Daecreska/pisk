@@ -552,9 +552,21 @@ export class MultiSourceEngine {
         }
 
         if (options.runAiAnalysis || options.updateLeadScores) {
-          const provider = getSetting(this.db, 'ai_provider', 'gemini') as AiProvider;
-          const avail = getProviderAvailability();
-          const configured = provider === 'gemini' ? avail.geminiConfigured : avail.groqConfigured;
+          const provider = getSetting(this.db, 'ai_provider', 'auto') as AiProvider;
+          const avail = getProviderAvailability(this.db);
+          const configured =
+            provider === 'auto'
+              ? avail.geminiConfigured ||
+                avail.groqConfigured ||
+                avail.openrouterConfigured ||
+                avail.ollamaConfigured
+              : provider === 'gemini'
+                ? avail.geminiConfigured
+                : provider === 'groq'
+                  ? avail.groqConfigured
+                  : provider === 'openrouter'
+                    ? avail.openrouterConfigured
+                    : avail.ollamaConfigured;
           if (!configured) {
             warnings.push(`AI (${provider}) skipped: API key not configured.`);
           } else {

@@ -250,6 +250,7 @@ export class GoogleMapsAdapter extends BaseSourceAdapter {
         PATH: process.env.PATH || '',
         NODE_ENV: process.env.NODE_ENV || 'development',
         BACKEND_URL: backendUrl,
+        ...(process.versions.electron ? { ELECTRON_RUN_AS_NODE: '1' } : {}),
       },
       stderr: 'pipe',
     });

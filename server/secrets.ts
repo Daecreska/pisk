@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import dotenv from 'dotenv';
 import type { DatabaseSync } from 'node:sqlite';
+import { validatePublicHttpUrl } from './auditor.ts';
 
 export const SUPPORTED_SECRET_KEYS = [
   'GEMINI_API_KEY',
@@ -29,7 +30,23 @@ export interface SecretStatusItem {
   updatedAt: string | null;
 }
 
-const PLACEHOLDER_VALUES = new Set(['MY_GEMINI_API_KEY', 'MY_APP_URL', '']);
+const PLACEHOLDER_VALUES = new Set([
+  '',
+  'MY_GEMINI_API_KEY',
+  'MY_APP_URL',
+  'YOUR_API_KEY',
+  'YOUR_GEMINI_API_KEY',
+  'YOUR_GROQ_API_KEY',
+  'API_KEY',
+  'REPLACE_ME',
+  'CHANGEME',
+  'TODO',
+  'NONE',
+  'NULL',
+  'TEST',
+  'DEMO',
+  'EXAMPLE',
+]);
 
 let envInitialized = false;
 
@@ -55,6 +72,206 @@ export function loadEnvFiles(force = false): void {
 
 export function isSupportedSecretKey(key: string): key is SupportedSecretKey {
   return (SUPPORTED_SECRET_KEYS as readonly string[]).includes(key);
+}
+
+export function validateSecretFormatSync(keyName: SupportedSecretKey, rawValue: string): string {
+  const clean = rawValue.trim();
+  if (!clean) {
+    throw new Error(`${keyName}: значение не может быть пустым.`);
+  }
+  if (PLACEHOLDER_VALUES.has(clean) || PLACEHOLDER_VALUES.has(clean.toUpperCase())) {
+    throw new Error(`${keyName}: укажите реальный ключ вместо демонстрационного плейсхолдера.`);
+  }
+
+  if (keyName === 'OLLAMA_BASE_URL' || keyName === 'OUTBOUND_WEBHOOK_URL') {
+    if (/\s/.test(clean)) {
+      throw new Error(`${keyName}: URL не должен содержать пробелы или переносы строк.`);
+    }
+    let parsed: URL;
+    try {
+      parsed = new URL(clean);
+    } catch {
+      throw new Error(`${keyName}: некорректный URL (ожидается http:// или https://).`);
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      throw new Error(`${keyName}: поддерживаются только протоколы http:// и https://.`);
+    }
+    return parsed.toString().replace(/\/$/, '');
+  }
+
+  if (/[^\x21-\x7E]/.test(clean)) {
+    throw new Error(
+      `${keyName}: допускаются только печатные ASCII-символы без пробелов, переносов строк и кириллицы.`,
+    );
+  }
+
+  try {
+    new Headers({ Authorization: `Bearer ${clean}` });
+  } catch {
+    throw new Error(`${keyName}: содержит недопустимые символы для HTTP-заголовков.`);
+  }
+
+  switch (keyName) {
+    case 'GEMINI_API_KEY':
+      if (!/^AIza[0-9A-Za-z_-]{20,}$/.test(clean)) {
+        throw new Error('GEMINI_API_KEY должен начинаться с "AIza" и содержать не менее 24 символов ASCII.');
+      }
+      break;
+    case 'GROQ_API_KEY':
+      if (!/^gsk_[0-9A-Za-z_-]{20,}$/.test(clean)) {
+        throw new Error('GROQ_API_KEY должен начинаться с "gsk_" и содержать не менее 24 символов ASCII.');
+      }
+      break;
+    case 'OPENROUTER_API_KEY':
+      if (!/^sk-or-v1-[0-9A-Za-z_-]{20,}$/.test(clean)) {
+        throw new Error('OPENROUTER_API_KEY должен начинаться с "sk-or-v1-" и содержать не менее 29 символов ASCII.');
+      }
+      break;
+    case 'JINA_API_KEY':
+      if (!/^jina_[0-9A-Za-z_-]{16,}$/.test(clean)) {
+        throw new Error('JINA_API_KEY должен начинаться с "jina_" и содержать не менее 21 символа ASCII.');
+      }
+      break;
+    case 'PAGESPEED_API_KEY':
+    case 'SERPER_API_KEY':
+    case 'HUNTER_API_KEY':
+      if (!/^[0-9A-Za-z_-]{16,}$/.test(clean)) {
+        throw new Error(`${keyName} должен состоять из латинских букв, цифр, "_" или "-" (от 16 символов).`);
+      }
+      break;
+    case 'FOURSQUARE_API_KEY':
+      if (!/^[\x21-\x7E]{20,}$/.test(clean)) {
+        throw new Error('FOURSQUARE_API_KEY должен содержать не менее 20 печатных ASCII-символов без пробелов.');
+      }
+      break;
+    case 'TELEGRAM_BOT_TOKEN':
+      if (!/^\d{6,15}:[A-Za-z0-9_-]{25,60}$/.test(clean)) {
+        throw new Error('TELEGRAM_BOT_TOKEN должен соответствовать формату <digits>:<token> (например 123456:ABC-DEF...).');
+      }
+      break;
+    case 'TELEGRAM_CHAT_ID':
+      if (!/^(?:-?\d{5,20}|@[A-Za-z0-9_]{5,32})$/.test(clean)) {
+        throw new Error('TELEGRAM_CHAT_ID должен быть числовым ID (например -1001234567890) или @username.');
+      }
+      break;
+  }
+
+  return clean;
+}
+
+export async function validateSecretFormat(keyName: SupportedSecretKey, rawValue: string): Promise<string> {
+  const clean = validateSecretFormatSync(keyName, rawValue);
+  if (keyName === 'OUTBOUND_WEBHOOK_URL') {
+    await validatePublicHttpUrl(clean);
+  }
+  return clean;
+}
+
+export async function verifySecretConnection(keyName: SupportedSecretKey, rawValue: string): Promise<string> {
+  const clean = await validateSecretFormat(keyName, rawValue);
+
+  if (keyName === 'GROQ_API_KEY') {
+    let res: Response;
+    try {
+      res = await fetch('https://api.groq.com/openai/v1/models', {
+        headers: { Authorization: `Bearer ${clean}` },
+        signal: AbortSignal.timeout(8000),
+      });
+    } catch (err) {
+      throw new Error(`Не удалось проверить GROQ_API_KEY: ${err instanceof Error ? err.message : 'network error'}`);
+    }
+    if (!res.ok) {
+      throw new Error(`Groq отклонил API-ключ (HTTP ${res.status}). Проверьте правильность ключа.`);
+    }
+    return clean;
+  }
+
+  if (keyName === 'OPENROUTER_API_KEY') {
+    let res: Response;
+    try {
+      res = await fetch('https://openrouter.ai/api/v1/auth/key', {
+        headers: { Authorization: `Bearer ${clean}` },
+        signal: AbortSignal.timeout(8000),
+      });
+    } catch (err) {
+      throw new Error(`Не удалось проверить OPENROUTER_API_KEY: ${err instanceof Error ? err.message : 'network error'}`);
+    }
+    if (!res.ok) {
+      throw new Error(`OpenRouter отклонил API-ключ (HTTP ${res.status}). Проверьте правильность ключа.`);
+    }
+    return clean;
+  }
+
+  if (keyName === 'GEMINI_API_KEY') {
+    let res: Response;
+    try {
+      res = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(clean)}`,
+        { signal: AbortSignal.timeout(8000) },
+      );
+    } catch (err) {
+      throw new Error(`Не удалось проверить GEMINI_API_KEY: ${err instanceof Error ? err.message : 'network error'}`);
+    }
+    if (!res.ok) {
+      throw new Error(`Google Gemini отклонил API-ключ (HTTP ${res.status}). Проверьте правильность ключа.`);
+    }
+    return clean;
+  }
+
+  if (keyName === 'OLLAMA_BASE_URL') {
+    let res: Response;
+    try {
+      res = await fetch(`${clean}/api/tags`, { signal: AbortSignal.timeout(4000) });
+    } catch {
+      throw new Error(`Ollama недоступна по адресу ${clean}. Убедитесь, что локальный сервер Ollama запущен.`);
+    }
+    if (!res.ok) {
+      throw new Error(`Ollama по адресу ${clean} вернула HTTP ${res.status}.`);
+    }
+    return clean;
+  }
+
+  if (keyName === 'TELEGRAM_BOT_TOKEN') {
+    let res: Response;
+    try {
+      res = await fetch(`https://api.telegram.org/bot${clean}/getMe`, {
+        signal: AbortSignal.timeout(8000),
+      });
+    } catch (err) {
+      throw new Error(`Не удалось проверить TELEGRAM_BOT_TOKEN: ${err instanceof Error ? err.message : 'network error'}`);
+    }
+    const data = (await res.json().catch(() => null)) as { ok?: boolean; description?: string } | null;
+    if (!res.ok || !data?.ok) {
+      throw new Error(`Telegram отклонил Bot Token: ${data?.description || `HTTP ${res.status}`}`);
+    }
+    return clean;
+  }
+
+  if (keyName === 'HUNTER_API_KEY') {
+    let res: Response;
+    try {
+      res = await fetch(`https://api.hunter.io/v2/account?api_key=${encodeURIComponent(clean)}`, {
+        signal: AbortSignal.timeout(8000),
+      });
+    } catch (err) {
+      throw new Error(`Не удалось проверить HUNTER_API_KEY: ${err instanceof Error ? err.message : 'network error'}`);
+    }
+    if (!res.ok) {
+      throw new Error(`Hunter.io отклонил API-ключ (HTTP ${res.status}). Проверьте правильность ключа.`);
+    }
+    return clean;
+  }
+
+  return clean;
+}
+
+function isUsableSecretValue(keyName: SupportedSecretKey, value: string): boolean {
+  try {
+    validateSecretFormatSync(keyName, value);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function getMasterKeyPath(): string {
@@ -156,12 +373,13 @@ export function setEncryptedSecret(
   keyName: SupportedSecretKey,
   plaintext: string,
 ): SecretStatusItem {
-  const clean = plaintext.trim();
-  if (!clean) {
+  const trimmed = plaintext.trim();
+  if (!trimmed) {
     deleteEncryptedSecret(db, keyName);
     return getSecretStatus(db, keyName);
   }
 
+  const clean = validateSecretFormatSync(keyName, trimmed);
   const enc = encryptValue(clean);
   const now = new Date().toISOString();
   db.prepare(`
@@ -201,39 +419,56 @@ export function getSecret(db: DatabaseSync, keyName: SupportedSecretKey): string
         iv: row.iv,
         authTag: row.auth_tag,
       }).trim();
-      if (decrypted && !PLACEHOLDER_VALUES.has(decrypted)) {
-        return decrypted;
+      if (isUsableSecretValue(keyName, decrypted)) {
+        return keyName === 'OLLAMA_BASE_URL' || keyName === 'OUTBOUND_WEBHOOK_URL'
+          ? validateSecretFormatSync(keyName, decrypted)
+          : decrypted;
       }
     } catch {
-      // If master key changed or record unreadable, fall back safely to process.env
+      // If master key changed, record unreadable, or legacy invalid value exists, fall back safely
     }
   }
 
   const envVal = process.env[keyName]?.trim() ?? '';
-  if (!envVal || PLACEHOLDER_VALUES.has(envVal)) {
+  if (!isUsableSecretValue(keyName, envVal)) {
     return null;
   }
-  return envVal;
+  return keyName === 'OLLAMA_BASE_URL' || keyName === 'OUTBOUND_WEBHOOK_URL'
+    ? validateSecretFormatSync(keyName, envVal)
+    : envVal;
 }
 
 export function getSecretStatus(db: DatabaseSync, keyName: SupportedSecretKey): SecretStatusItem {
   loadEnvFiles();
   const row = db
-    .prepare('SELECT hint, updated_at FROM encrypted_secrets WHERE key_name = ?')
-    .get(keyName) as { hint: string; updated_at: string } | undefined;
+    .prepare('SELECT encrypted_value, iv, auth_tag, hint, updated_at FROM encrypted_secrets WHERE key_name = ?')
+    .get(keyName) as
+    | { encrypted_value: string; iv: string; auth_tag: string; hint: string; updated_at: string }
+    | undefined;
 
   if (row) {
-    return {
-      keyName,
-      configured: true,
-      masked: row.hint,
-      source: 'ui',
-      updatedAt: row.updated_at,
-    };
+    try {
+      const decrypted = decryptValue({
+        encryptedValue: row.encrypted_value,
+        iv: row.iv,
+        authTag: row.auth_tag,
+      }).trim();
+      if (isUsableSecretValue(keyName, decrypted)) {
+        return {
+          keyName,
+          configured: true,
+          masked: row.hint,
+          source: 'ui',
+          updatedAt: row.updated_at,
+        };
+      }
+    } catch {
+      // Legacy corrupted or invalid secret must not appear as valid green (ui)
+    }
   }
 
   const envVal = process.env[keyName]?.trim() ?? '';
-  if (envVal && !PLACEHOLDER_VALUES.has(envVal)) {
+  if (isUsableSecretValue(keyName, envVal)) {
     return {
       keyName,
       configured: true,

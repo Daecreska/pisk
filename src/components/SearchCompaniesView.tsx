@@ -73,6 +73,7 @@ const ACTIVE_STATUSES: SearchJobStatus[] = [
 ];
 
 export interface SearchPrefill {
+  engine?: SearchEngine;
   city: string;
   categories: string[];
   platform: GeoPlatform;
@@ -137,7 +138,7 @@ export const SearchCompaniesView: React.FC<SearchCompaniesViewProps> = ({
   onOpenIntegrationStatus,
   onOpenLeads,
 }) => {
-  const [engine, setEngine] = useState<SearchEngine>('overpass_osm');
+  const [engine, setEngine] = useState<SearchEngine>(prefill?.engine ?? 'overpass_osm');
   const [city, setCity] = useState(prefill?.city ?? '');
   const [selectedCategories, setSelectedCategories] = useState<string[]>(prefill?.categories ?? []);
   const [categorySearch, setCategorySearch] = useState('');
@@ -158,6 +159,9 @@ export const SearchCompaniesView: React.FC<SearchCompaniesViewProps> = ({
 
   React.useEffect(() => {
     if (prefill) {
+      if (prefill.engine) {
+        setEngine(prefill.engine);
+      }
       setCity(prefill.city);
       setSelectedCategories(prefill.categories);
       setPlatform(prefill.platform);

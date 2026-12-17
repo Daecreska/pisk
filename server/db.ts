@@ -210,6 +210,7 @@ export function getDb(): DatabaseSync {
       channel TEXT NOT NULL,
       direction TEXT NOT NULL DEFAULT 'outbound',
       summary TEXT NOT NULL,
+      outcome TEXT NOT NULL DEFAULT '',
       payload TEXT,
       created_at TEXT NOT NULL
     );
@@ -445,6 +446,8 @@ export function getDb(): DatabaseSync {
   ensureColumn(db, 'ai_analyses', 'recommended_service', 'TEXT');
   ensureColumn(db, 'ai_analyses', 'reasoning', 'TEXT');
   ensureColumn(db, 'ai_analyses', 'confidence_level', 'TEXT');
+
+  ensureColumn(db, 'crm_interactions', 'outcome', "TEXT NOT NULL DEFAULT ''");
 
   dbInstance = db;
   return db;

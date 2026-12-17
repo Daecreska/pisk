@@ -108,6 +108,7 @@ export const SearchHistoryView: React.FC<SearchHistoryViewProps> = ({
                         type="button"
                         onClick={() =>
                           onRepeatSearch({
+                            engine: 'geoleadscraper',
                             city: job.city,
                             categories: [job.category],
                             platform: job.platform as GeoPlatform,

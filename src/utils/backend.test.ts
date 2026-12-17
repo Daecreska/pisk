@@ -12,12 +12,20 @@ import {
   fetchWithSsrfRedirectGuard,
   validatePublicHttpUrl,
 } from '../../server/auditor';
-import { runRealAiAnalysis, validateAiAnalysisJson } from '../../server/aiAnalyzer';
+import {
+  getProviderAvailability,
+  runRealAiAnalysis,
+  validateAiAnalysisJson,
+} from '../../server/aiAnalyzer';
 import { getDashboardData, queryBusinesses, queryMarketIntelligence } from '../../server/queries';
 import {
+  encryptValue,
   getSecret,
+  getSecretStatus,
   listSecretsStatus,
   setEncryptedSecret,
+  validateSecretFormat,
+  verifySecretConnection,
 } from '../../server/secrets';
 import { computeBusinessScore, recalculateBusinessScore } from '../../server/scoring';
 import { enqueueTask, processSingleQueuedTask } from '../../server/worker';
@@ -639,7 +647,7 @@ test(
     let groqCalls = 0;
 
     try {
-      setEncryptedSecret(db, 'GROQ_API_KEY', 'gsk_failover_test_12345');
+      setEncryptedSecret(db, 'GROQ_API_KEY', 'gsk_failover_test_123456');
       setEncryptedSecret(db, 'OLLAMA_BASE_URL', ollamaUrl);
 
       const now = new Date().toISOString();
@@ -750,5 +758,117 @@ test(
     assert.ok(singlePdf.length > 1500);
   }),
 );
+
+test(
+  'Secret validation rejects Cyrillic/spaces/placeholders/SSRF webhooks, filters legacy garbage in DB, and checks live keys',
+  withTempDb(async (db) => {
+    const tmpKeyDir = fs.mkdtempSync(path.join(os.tmpdir(), 'buildly-sec-val-'));
+    const prevKeyPath = process.env.BUILDLY_MASTER_KEY_PATH;
+    process.env.BUILDLY_MASTER_KEY_PATH = path.join(tmpKeyDir, '.master.key');
+    const origFetch = globalThis.fetch;
+
+    try {
+      await assert.rejects(() => validateSecretFormat('GEMINI_API_KEY', 'фывыв'), /ASCII/);
+      await assert.rejects(() => validateSecretFormat('GROQ_API_KEY', 'gsk_with space 1234567890'), /ASCII/);
+      await assert.rejects(() => validateSecretFormat('GEMINI_API_KEY', 'MY_GEMINI_API_KEY'), /плейсхолдера/);
+      await assert.rejects(() => validateSecretFormat('GEMINI_API_KEY', 'bad-prefix-key-1234567890'), /AIza/);
+      await assert.rejects(
+        () => validateSecretFormat('OUTBOUND_WEBHOOK_URL', 'http://127.0.0.1:9000/hook'),
+        /Private or loopback/,
+      );
+
+      // Simulate legacy invalid garbage already written to encrypted_secrets
+      const badEnc = encryptValue('фывыв');
+      db.prepare(`
+        INSERT INTO encrypted_secrets (key_name, encrypted_value, iv, auth_tag, hint, updated_at)
+        VALUES ('GEMINI_API_KEY', ?, ?, ?, 'фы...ыв', ?)
+      `).run(badEnc.encryptedValue, badEnc.iv, badEnc.authTag, new Date().toISOString());
+
+      assert.equal(getSecret(db, 'GEMINI_API_KEY'), null);
+      assert.equal(getSecretStatus(db, 'GEMINI_API_KEY').configured, false);
+
+      // Live key check should reject 401 and accept 200
+      globalThis.fetch = (async () => new Response('Unauthorized', { status: 401 })) as typeof fetch;
+      await assert.rejects(
+        () => verifySecretConnection('GROQ_API_KEY', 'gsk_invalid_live_token_123456'),
+        /HTTP 401/,
+      );
+
+      globalThis.fetch = (async () =>
+        new Response(JSON.stringify({ data: [] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })) as typeof fetch;
+      const verified = await verifySecretConnection('GROQ_API_KEY', 'gsk_valid_live_token_1234567');
+      assert.equal(verified, 'gsk_valid_live_token_1234567');
+    } finally {
+      globalThis.fetch = origFetch;
+      if (prevKeyPath === undefined) delete process.env.BUILDLY_MASTER_KEY_PATH;
+      else process.env.BUILDLY_MASTER_KEY_PATH = prevKeyPath;
+      fs.rmSync(tmpKeyDir, { recursive: true, force: true });
+    }
+  }),
+);
+
+test(
+  'CRM records and crm_interactions with crm_id and outcome persist without SQLite column errors',
+  withTempDb((db) => {
+    const now = new Date().toISOString();
+    const bizInfo = db
+      .prepare(`
+        INSERT INTO businesses (
+          name, category, city, address, website_status, activity_status, source, source_date, created_at, updated_at
+        ) VALUES ('CRM Test Clinic', 'Стоматологии', 'Минск', 'ул. Ленина 10', 'confirmed_absent', 'active', 'Test', ?, ?, ?)
+      `)
+      .run(now, now, now);
+    const businessId = Number(bizInfo.lastInsertRowid);
+
+    db.prepare(`
+      INSERT INTO crm_records (business_id, stage, notes, offer_text, follow_up_date, updated_at)
+      VALUES (?, 'New', 'Initial call', '', NULL, ?)
+    `).run(businessId, now);
+    const crmRow = db.prepare('SELECT id FROM crm_records WHERE business_id = ?').get(businessId) as { id: number };
+
+    db.prepare(`
+      INSERT INTO crm_interactions (crm_id, business_id, channel, direction, summary, outcome, created_at)
+      VALUES (?, ?, 'telegram', 'outbound', 'Sent proposal', 'Callback scheduled', ?)
+    `).run(crmRow.id, businessId, now);
+
+    const interaction = db
+      .prepare('SELECT crm_id, outcome FROM crm_interactions WHERE business_id = ?')
+      .get(businessId) as { crm_id: number; outcome: string };
+    assert.equal(interaction.crm_id, crmRow.id);
+    assert.equal(interaction.outcome, 'Callback scheduled');
+  }),
+);
+
+test(
+  'getProviderAvailability reports ollamaConfigured=false unless OLLAMA_BASE_URL is explicitly configured',
+  withTempDb((db) => {
+    const tmpKeyDir = fs.mkdtempSync(path.join(os.tmpdir(), 'buildly-ollama-'));
+    const prevKeyPath = process.env.BUILDLY_MASTER_KEY_PATH;
+    const prevOllama = process.env.OLLAMA_BASE_URL;
+    process.env.BUILDLY_MASTER_KEY_PATH = path.join(tmpKeyDir, '.master.key');
+    delete process.env.OLLAMA_BASE_URL;
+
+    try {
+      const initial = getProviderAvailability(db);
+      assert.equal(initial.ollamaConfigured, false);
+      assert.equal(initial.ollamaBaseUrl, 'http://localhost:11434');
+
+      setEncryptedSecret(db, 'OLLAMA_BASE_URL', 'http://127.0.0.1:11434/');
+      const configured = getProviderAvailability(db);
+      assert.equal(configured.ollamaConfigured, true);
+      assert.equal(configured.ollamaBaseUrl, 'http://127.0.0.1:11434');
+    } finally {
+      if (prevOllama === undefined) delete process.env.OLLAMA_BASE_URL;
+      else process.env.OLLAMA_BASE_URL = prevOllama;
+      if (prevKeyPath === undefined) delete process.env.BUILDLY_MASTER_KEY_PATH;
+      else process.env.BUILDLY_MASTER_KEY_PATH = prevKeyPath;
+      fs.rmSync(tmpKeyDir, { recursive: true, force: true });
+    }
+  }),
+);
+
 
 

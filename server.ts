@@ -1,18 +1,28 @@
-import dotenv from 'dotenv';
-import 'dotenv/config';
 import express from 'express';
-import path from 'node:path';
 import fs from 'node:fs';
+import type { Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import path from 'node:path';
 import {
   AiServiceError,
+  DEFAULT_MODELS,
+  generateMultiFormatOffers,
+  generateWebsiteConcept,
   getProviderAvailability,
+  listProviderModels,
   runRealAiAnalysis,
   testAiProviderConnection,
   type AiProvider,
+  type ConcreteAiProvider,
 } from './server/aiAnalyzer.ts';
 import { runRealWebsiteAudit, validatePublicHttpUrl } from './server/auditor.ts';
-import { closeDb, getDb } from './server/db.ts';
-import { buildImportPreview, commitImportToSqlite, type CanonicalField } from './server/importer.ts';
+import { closeDb, getDb, getDbPath, logActivity } from './server/db.ts';
+import { enrichBusinessContacts } from './server/enricher.ts';
+import {
+  buildBusinessesXlsxBuffer,
+  buildDatabasePdfBuffer,
+  buildSingleBusinessPdfBuffer,
+} from './server/exporter.ts';
 import {
   checkIntegrationStatus,
   getGeoLeadScraperBackendUrl,
@@ -21,22 +31,109 @@ import {
   stopWaitingOnJob,
   type GeoPlatform,
 } from './server/geoleadscraper.ts';
-import { parseChatArchiveContent, type ChatPlatform } from './server/leadEngine/adapters/chatImportAdapter.ts';
-import { mergeAndImportLeads } from './server/leadEngine/deduplicator.ts';
-import { MultiSourceEngine } from './server/leadEngine/queueManager.ts';
-import type { BatchOptions, SourceId } from './server/leadEngine/types.ts';
-import { getBusinessSources, getDashboardData, getSetting, queryBusinesses, queryMarketIntelligence, setSetting } from './server/queries.ts';
+import { buildImportPreview, commitImportToSqlite, type CanonicalField } from './server/importer.ts';
+import { runHeadlessCollectorJob, type SearchEngine } from './server/leadCollectors.ts';
+import {
+  getDashboardData,
+  getSetting,
+  queryBusinesses,
+  queryCompetitorComparison,
+  queryMarketIntelligence,
+  queryRecommendations,
+  setSetting,
+} from './server/queries.ts';
+import { runScheduledJobNow, startScheduler, stopScheduler } from './server/scheduler.ts';
+import {
+  computeBusinessScore,
+  getScoringWeights,
+  recalculateAllScores,
+  recalculateBusinessScore,
+} from './server/scoring.ts';
+import {
+  deleteEncryptedSecret,
+  isSupportedSecretKey,
+  listSecretsStatus,
+  loadEnvFiles,
+  setEncryptedSecret,
+} from './server/secrets.ts';
+import {
+  enqueuePipelineForBusinesses,
+  enqueueTask,
+  getAutomationStatus,
+  isWorkerEnabled,
+  sendTelegramAlert,
+  sendWebhookEvent,
+  setWorkerEnabled,
+  startWorker,
+  stopWorker,
+  type TaskType,
+} from './server/worker.ts';
 
-export async function startServer(options?: { port?: number; host?: string }) {
-  if (process.env.LEADHUNTER_USER_ENV && fs.existsSync(process.env.LEADHUNTER_USER_ENV)) {
-    dotenv.config({ path: process.env.LEADHUNTER_USER_ENV, override: false });
+loadEnvFiles();
+
+const ALLOWED_AI_PROVIDERS: AiProvider[] = ['auto', 'gemini', 'groq', 'openrouter', 'ollama'];
+const ALLOWED_CRM_STAGES = new Set([
+  'New',
+  'Analyzed',
+  'Ready to Contact',
+  'Contacted',
+  'Replied',
+  'Negotiation',
+  'Won',
+  'Lost',
+  'Archived',
+]);
+
+function parseAiProvider(raw: unknown, fallback: AiProvider): AiProvider {
+  if (typeof raw === 'string' && (ALLOWED_AI_PROVIDERS as string[]).includes(raw)) {
+    return raw as AiProvider;
   }
+  return fallback;
+}
+
+function buildSettingsSnapshot(db: ReturnType<typeof getDb>) {
+  return {
+    workspaceName: getSetting(db, 'workspace_name', 'Lead Operations'),
+    aiProvider: parseAiProvider(getSetting(db, 'ai_provider', 'auto'), 'auto'),
+    aiModels: {
+      gemini: getSetting(db, 'ai_model_gemini', DEFAULT_MODELS.gemini),
+      groq: getSetting(db, 'ai_model_groq', DEFAULT_MODELS.groq),
+      openrouter: getSetting(db, 'ai_model_openrouter', DEFAULT_MODELS.openrouter),
+      ollama: getSetting(db, 'ai_model_ollama', DEFAULT_MODELS.ollama),
+    },
+    weakWebsiteThreshold: Number(getSetting(db, 'weak_website_threshold', '60')) || 60,
+    minAutoAiScore: Number(getSetting(db, 'min_auto_ai_score', '65')) || 65,
+    aiRpmDelayMs: Number(getSetting(db, 'ai_rpm_delay_ms', '3500')) || 3500,
+    autoPipelineOnImport: getSetting(db, 'auto_pipeline_on_import', '1') === '1',
+    workerEnabled: isWorkerEnabled(db),
+    scoringWeights: getScoringWeights(db),
+    geoleadscraperBackendUrl: getGeoLeadScraperBackendUrl(db),
+    geoleadscraperMcpPath: resolveMcpServerPath(db),
+    providers: getProviderAvailability(db),
+  };
+}
+
+export interface StartServerOptions {
+  port?: number;
+  host?: string;
+}
+
+export interface StartedServerHandle {
+  port: number;
+  server: Server;
+  shutdown: () => void;
+}
+
+export async function startServer(
+  options: StartServerOptions = {},
+): Promise<StartedServerHandle> {
+  loadEnvFiles();
   const app = express();
   app.use(express.json({ limit: '15mb' }));
 
   const db = getDb();
-  const multiEngine = new MultiSourceEngine(db);
-  await multiEngine.initialize();
+  startWorker(db);
+  startScheduler(db);
 
   // Dashboard aggregated SQLite metrics
   app.get('/api/dashboard', (_req, res) => {
@@ -47,13 +144,14 @@ export async function startServer(options?: { port?: number; host?: string }) {
     }
   });
 
-  // Businesses CRUD + filters + sorting
+  // Businesses CRUD + filters + sorting + rich details + enrichment
   app.get('/api/businesses', (req, res) => {
     try {
       const rows = queryBusinesses(db, {
         search: typeof req.query.search === 'string' ? req.query.search : undefined,
         category: typeof req.query.category === 'string' ? req.query.category : undefined,
         websiteStatus: typeof req.query.websiteStatus === 'string' ? req.query.websiteStatus : undefined,
+        priorityTier: typeof req.query.priorityTier === 'string' ? req.query.priorityTier : undefined,
         sortBy: typeof req.query.sortBy === 'string' ? req.query.sortBy : undefined,
         sortDir: req.query.sortDir === 'asc' ? 'asc' : 'desc',
       });
@@ -63,6 +161,80 @@ export async function startServer(options?: { port?: number; host?: string }) {
       res.json({ businesses: rows, categories });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load businesses' });
+    }
+  });
+
+  app.get('/api/businesses/:id/details', (req, res) => {
+    try {
+      const id = Number(req.params.id);
+      if (!Number.isInteger(id) || id <= 0) {
+        res.status(400).json({ error: 'Invalid business ID.' });
+        return;
+      }
+      const business = db.prepare('SELECT * FROM businesses WHERE id = ?').get(id) as
+        | Record<string, unknown>
+        | undefined;
+      if (!business) {
+        res.status(404).json({ error: 'Business not found.' });
+        return;
+      }
+
+      const audits = db
+        .prepare('SELECT * FROM website_audits WHERE business_id = ? ORDER BY id DESC')
+        .all(id);
+      const analyses = db
+        .prepare('SELECT * FROM ai_analyses WHERE business_id = ? ORDER BY id DESC')
+        .all(id);
+      const contacts = db
+        .prepare('SELECT * FROM contacts WHERE business_id = ? ORDER BY verified DESC, id DESC')
+        .all(id);
+      const crm = db.prepare('SELECT * FROM crm_records WHERE business_id = ?').get(id) ?? null;
+      const interactions = db
+        .prepare('SELECT * FROM crm_interactions WHERE business_id = ? ORDER BY id DESC')
+        .all(id);
+      const websiteConcepts = db
+        .prepare('SELECT * FROM website_concepts WHERE business_id = ? ORDER BY id DESC')
+        .all(id);
+
+      let scoreBreakdown = null;
+      if (typeof business.score_breakdown_json === 'string' && business.score_breakdown_json) {
+        try {
+          scoreBreakdown = JSON.parse(business.score_breakdown_json);
+        } catch {
+          scoreBreakdown = computeBusinessScore(db, id);
+        }
+      } else {
+        scoreBreakdown = computeBusinessScore(db, id);
+      }
+
+      res.json({
+        business,
+        audits,
+        analyses,
+        contacts,
+        crm,
+        interactions,
+        websiteConcepts,
+        scoreBreakdown,
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load company details' });
+    }
+  });
+
+  app.post('/api/businesses/:id/enrich', async (req, res) => {
+    try {
+      const id = Number(req.params.id);
+      if (!Number.isInteger(id) || id <= 0) {
+        res.status(400).json({ error: 'Invalid business ID.' });
+        return;
+      }
+      const enrichment = await enrichBusinessContacts(db, id);
+      const business = db.prepare('SELECT * FROM businesses WHERE id = ?').get(id);
+      const contacts = db.prepare('SELECT * FROM contacts WHERE business_id = ? ORDER BY id DESC').all(id);
+      res.json({ enrichment, business, contacts });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Contact enrichment failed' });
     }
   });
 
@@ -148,7 +320,18 @@ export async function startServer(options?: { port?: number; host?: string }) {
           now,
         );
 
-      const created = db.prepare('SELECT * FROM businesses WHERE id = ?').get(Number(info.lastInsertRowid));
+      const bizId = Number(info.lastInsertRowid);
+      const insertContact = db.prepare(`
+        INSERT OR IGNORE INTO contacts (business_id, type, value, label, source, verified, created_at)
+        VALUES (?, ?, ?, ?, 'Manual', 1, ?)
+      `);
+      if (phone) insertContact.run(bizId, 'phone', phone, 'Primary phone', now);
+      if (email) insertContact.run(bizId, 'email', email, 'Primary email', now);
+
+      recalculateBusinessScore(db, bizId);
+      enqueuePipelineForBusinesses(db, [bizId]);
+
+      const created = db.prepare('SELECT * FROM businesses WHERE id = ?').get(bizId);
       res.status(201).json({ business: created });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to create business' });
@@ -205,6 +388,7 @@ export async function startServer(options?: { port?: number; host?: string }) {
         WHERE id = ?
       `).run(name, category, city, address, phone, email, website, websiteStatus, activityStatus, now, id);
 
+      recalculateBusinessScore(db, id);
       const updated = db.prepare('SELECT * FROM businesses WHERE id = ?').get(id);
       res.json({ business: updated });
     } catch (err) {
@@ -291,13 +475,14 @@ export async function startServer(options?: { port?: number; host?: string }) {
       }
       const preview = buildImportPreview(db, filename, base64Content, columnMapping, source || 'GeoLeadScraper');
       const result = commitImportToSqlite(db, preview);
-      res.json(result);
+      const queuedTasks = enqueuePipelineForBusinesses(db, result.importedBusinessIds);
+      res.json({ ...result, queuedTasks });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Import commit failed' });
     }
   });
 
-  // Real Website Audit
+  // Real Website Audit 2.0
   app.get('/api/audits', (_req, res) => {
     try {
       const audits = db
@@ -348,23 +533,95 @@ export async function startServer(options?: { port?: number; host?: string }) {
     }
   });
 
-  // Real AI Analysis (Gemini / Groq)
+  // Scoring Recalculation
+  app.post('/api/scoring/recalculate/:businessId', (req, res) => {
+    try {
+      const id = Number(req.params.businessId);
+      if (!Number.isInteger(id) || id <= 0) {
+        res.status(400).json({ error: 'Invalid business ID.' });
+        return;
+      }
+      const breakdown = recalculateBusinessScore(db, id);
+      const business = db.prepare('SELECT * FROM businesses WHERE id = ?').get(id);
+      res.json({ breakdown, business });
+    } catch (err) {
+      res.status(404).json({ error: err instanceof Error ? err.message : 'Score recalculation failed' });
+    }
+  });
+
+  app.post('/api/scoring/recalculate-all', (_req, res) => {
+    try {
+      const summary = recalculateAllScores(db);
+      logActivity(
+        db,
+        'info',
+        'scoring',
+        `Recalculated lead scores for ${summary.updated} businesses (A:${summary.tierCounts.A}, B:${summary.tierCounts.B}, C:${summary.tierCounts.C})`,
+      );
+      res.json(summary);
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to recalculate all scores' });
+    }
+  });
+
+  // Recommendations & Competitor Analysis
+  app.get('/api/recommendations', (req, res) => {
+    try {
+      const filter = typeof req.query.filter === 'string' ? req.query.filter : 'all_prospective';
+      const items = queryRecommendations(db, filter);
+      res.json({ items, filter });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load recommendations' });
+    }
+  });
+
+  app.get('/api/competitors/:businessId', (req, res) => {
+    try {
+      const businessId = Number(req.params.businessId);
+      if (!Number.isInteger(businessId) || businessId <= 0) {
+        res.status(400).json({ error: 'Invalid business ID.' });
+        return;
+      }
+      const data = queryCompetitorComparison(db, businessId);
+      if (!data) {
+        res.status(404).json({ error: 'Business not found.' });
+        return;
+      }
+      res.json(data);
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to compare competitors' });
+    }
+  });
+
+  // Real AI Manager v2 (Auto / Gemini / Groq / OpenRouter / Ollama)
   app.get('/api/ai/analyses', (_req, res) => {
     try {
       const analyses = db
         .prepare(`
-          SELECT a.*, b.name AS business_name, b.category, b.city, b.website, b.website_status, b.audit_score
+          SELECT a.*, b.name AS business_name, b.category, b.city, b.website, b.website_status, b.audit_score, b.priority_tier
           FROM ai_analyses a
           JOIN businesses b ON b.id = a.business_id
           ORDER BY a.id DESC
         `)
         .all();
       const businesses = db
-        .prepare('SELECT id, name, category, city, website, website_status, audit_score, lead_score FROM businesses ORDER BY id DESC')
+        .prepare('SELECT id, name, category, city, website, website_status, audit_score, lead_score, priority_tier FROM businesses ORDER BY id DESC')
         .all();
       res.json({ analyses, businesses });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load AI analyses' });
+    }
+  });
+
+  app.get('/api/ai/models', async (req, res) => {
+    try {
+      const raw = typeof req.query.provider === 'string' ? req.query.provider : 'gemini';
+      const provider: ConcreteAiProvider =
+        raw === 'groq' || raw === 'openrouter' || raw === 'ollama' ? raw : 'gemini';
+      const result = await listProviderModels(db, provider);
+      res.json(result);
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to list models' });
     }
   });
 
@@ -375,13 +632,12 @@ export async function startServer(options?: { port?: number; host?: string }) {
         res.status(400).json({ error: 'Invalid business ID.' });
         return;
       }
-      const savedProvider = getSetting(db, 'ai_provider', 'gemini');
-      const requestedProvider =
-        req.body?.provider === 'groq' || req.body?.provider === 'gemini'
-          ? (req.body.provider as AiProvider)
-          : (savedProvider as AiProvider);
+      const savedProvider = parseAiProvider(getSetting(db, 'ai_provider', 'auto'), 'auto');
+      const requestedProvider = parseAiProvider(req.body?.provider, savedProvider);
+      const modelOverride =
+        typeof req.body?.model === 'string' && req.body.model.trim() ? req.body.model.trim() : undefined;
 
-      const result = await runRealAiAnalysis(db, businessId, requestedProvider);
+      const result = await runRealAiAnalysis(db, businessId, requestedProvider, modelOverride);
       res.json(result);
     } catch (err) {
       if (err instanceof AiServiceError) {
@@ -392,14 +648,51 @@ export async function startServer(options?: { port?: number; host?: string }) {
     }
   });
 
+  app.post('/api/ai/offers/:businessId', async (req, res) => {
+    try {
+      const businessId = Number(req.params.businessId);
+      if (!Number.isInteger(businessId) || businessId <= 0) {
+        res.status(400).json({ error: 'Invalid business ID.' });
+        return;
+      }
+      const savedProvider = parseAiProvider(getSetting(db, 'ai_provider', 'auto'), 'auto');
+      const requestedProvider = parseAiProvider(req.body?.provider, savedProvider);
+      const result = await generateMultiFormatOffers(db, businessId, requestedProvider);
+      res.json(result);
+    } catch (err) {
+      if (err instanceof AiServiceError) {
+        res.status(err.status).json({ code: err.code, error: err.message });
+        return;
+      }
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Offer generation failed' });
+    }
+  });
+
+  app.post('/api/ai/website-concept/:businessId', async (req, res) => {
+    try {
+      const businessId = Number(req.params.businessId);
+      if (!Number.isInteger(businessId) || businessId <= 0) {
+        res.status(400).json({ error: 'Invalid business ID.' });
+        return;
+      }
+      const savedProvider = parseAiProvider(getSetting(db, 'ai_provider', 'auto'), 'auto');
+      const requestedProvider = parseAiProvider(req.body?.provider, savedProvider);
+      const concept = await generateWebsiteConcept(db, businessId, requestedProvider);
+      res.status(201).json({ concept });
+    } catch (err) {
+      if (err instanceof AiServiceError) {
+        res.status(err.status).json({ code: err.code, error: err.message });
+        return;
+      }
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Concept generation failed' });
+    }
+  });
+
   app.post('/api/ai/test', async (req, res) => {
     try {
-      const savedProvider = getSetting(db, 'ai_provider', 'gemini');
-      const provider =
-        req.body?.provider === 'groq' || req.body?.provider === 'gemini'
-          ? (req.body.provider as AiProvider)
-          : (savedProvider as AiProvider);
-      const result = await testAiProviderConnection(provider);
+      const savedProvider = parseAiProvider(getSetting(db, 'ai_provider', 'gemini'), 'gemini');
+      const provider = parseAiProvider(req.body?.provider, savedProvider);
+      const result = await testAiProviderConnection(provider, db);
       res.json(result);
     } catch (err) {
       if (err instanceof AiServiceError) {
@@ -410,7 +703,7 @@ export async function startServer(options?: { port?: number; host?: string }) {
     }
   });
 
-  // Real CRM Records
+  // Real CRM Records v2 + Interactions History
   app.get('/api/crm', (_req, res) => {
     try {
       const records = db
@@ -425,7 +718,9 @@ export async function startServer(options?: { port?: number; host?: string }) {
             b.website,
             b.website_status,
             b.audit_score,
-            b.lead_score
+            b.lead_score,
+            b.priority_tier,
+            (SELECT COUNT(*) FROM crm_interactions ci WHERE ci.business_id = b.id) AS interactions_count
           FROM crm_records c
           JOIN businesses b ON b.id = c.business_id
           ORDER BY c.updated_at DESC, c.id DESC
@@ -460,20 +755,31 @@ export async function startServer(options?: { port?: number; host?: string }) {
         res.status(404).json({ error: 'Business not found.' });
         return;
       }
-      const stage = typeof req.body?.stage === 'string' && req.body.stage.trim() ? req.body.stage.trim() : 'New';
+      const rawStage = typeof req.body?.stage === 'string' && req.body.stage.trim() ? req.body.stage.trim() : 'New';
+      const stage = ALLOWED_CRM_STAGES.has(rawStage) ? rawStage : 'New';
       const notes = typeof req.body?.notes === 'string' ? req.body.notes : '';
-      const followUp = typeof req.body?.follow_up_date === 'string' && req.body.follow_up_date.trim() ? req.body.follow_up_date.trim() : null;
+      const offerText = typeof req.body?.offer_text === 'string' ? req.body.offer_text : '';
+      const followUp =
+        typeof req.body?.follow_up_date === 'string' && req.body.follow_up_date.trim()
+          ? req.body.follow_up_date.trim()
+          : null;
       const now = new Date().toISOString();
 
       db.prepare(`
         INSERT INTO crm_records (business_id, stage, notes, offer_text, follow_up_date, updated_at)
-        VALUES (?, ?, ?, '', ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?)
         ON CONFLICT(business_id) DO UPDATE SET
           stage = excluded.stage,
-          notes = excluded.notes,
-          follow_up_date = excluded.follow_up_date,
+          notes = COALESCE(NULLIF(excluded.notes, ''), crm_records.notes),
+          offer_text = COALESCE(NULLIF(excluded.offer_text, ''), crm_records.offer_text),
+          follow_up_date = COALESCE(excluded.follow_up_date, crm_records.follow_up_date),
           updated_at = excluded.updated_at
-      `).run(businessId, stage, notes, followUp, now);
+      `).run(businessId, stage, notes, offerText, followUp, now);
+
+      db.prepare(`
+        INSERT INTO crm_interactions (business_id, channel, direction, summary, outcome, created_at)
+        VALUES (?, 'crm', 'internal', ?, ?, ?)
+      `).run(businessId, `Добавлен / обновлён этап: ${stage}`, notes || 'CRM entry updated', now);
 
       const saved = db.prepare('SELECT * FROM crm_records WHERE business_id = ?').get(businessId);
       res.status(201).json({ record: saved });
@@ -494,7 +800,8 @@ export async function startServer(options?: { port?: number; host?: string }) {
         res.status(404).json({ error: 'CRM record not found.' });
         return;
       }
-      const stage = typeof req.body?.stage === 'string' ? req.body.stage : String(existing.stage);
+      const rawStage = typeof req.body?.stage === 'string' ? req.body.stage : String(existing.stage);
+      const stage = ALLOWED_CRM_STAGES.has(rawStage) ? rawStage : String(existing.stage);
       const notes = typeof req.body?.notes === 'string' ? req.body.notes : String(existing.notes);
       const offerText = typeof req.body?.offer_text === 'string' ? req.body.offer_text : String(existing.offer_text);
       const followUp =
@@ -511,10 +818,77 @@ export async function startServer(options?: { port?: number; host?: string }) {
         WHERE id = ?
       `).run(stage, notes, offerText, followUp, now, id);
 
+      if (stage !== String(existing.stage)) {
+        db.prepare(`
+          INSERT INTO crm_interactions (business_id, channel, direction, summary, outcome, created_at)
+          VALUES (?, 'crm', 'internal', ?, ?, ?)
+        `).run(
+          Number(existing.business_id),
+          `Смена этапа: ${String(existing.stage)} → ${stage}`,
+          notes || '',
+          now,
+        );
+      }
+
       const updated = db.prepare('SELECT * FROM crm_records WHERE id = ?').get(id);
       res.json({ record: updated });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to update CRM record' });
+    }
+  });
+
+  app.get('/api/crm/:id/interactions', (req, res) => {
+    try {
+      const id = Number(req.params.id);
+      const crm = db.prepare('SELECT business_id FROM crm_records WHERE id = ?').get(id) as
+        | { business_id: number }
+        | undefined;
+      if (!crm) {
+        res.status(404).json({ error: 'CRM record not found.' });
+        return;
+      }
+      const interactions = db
+        .prepare('SELECT * FROM crm_interactions WHERE business_id = ? ORDER BY id DESC')
+        .all(crm.business_id);
+      res.json({ interactions });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load interactions' });
+    }
+  });
+
+  app.post('/api/crm/:id/interactions', (req, res) => {
+    try {
+      const id = Number(req.params.id);
+      const crm = db.prepare('SELECT business_id FROM crm_records WHERE id = ?').get(id) as
+        | { business_id: number }
+        | undefined;
+      if (!crm) {
+        res.status(404).json({ error: 'CRM record not found.' });
+        return;
+      }
+      const channel = typeof req.body?.channel === 'string' && req.body.channel.trim() ? req.body.channel.trim() : 'telegram';
+      const direction = req.body?.direction === 'inbound' ? 'inbound' : 'outbound';
+      const summary = typeof req.body?.summary === 'string' ? req.body.summary.trim() : '';
+      const outcome = typeof req.body?.outcome === 'string' ? req.body.outcome.trim() : '';
+      if (!summary) {
+        res.status(400).json({ error: 'Interaction summary is required.' });
+        return;
+      }
+      const now = new Date().toISOString();
+      const info = db
+        .prepare(`
+          INSERT INTO crm_interactions (business_id, channel, direction, summary, outcome, created_at)
+          VALUES (?, ?, ?, ?, ?, ?)
+        `)
+        .run(crm.business_id, channel, direction, summary, outcome, now);
+
+      db.prepare('UPDATE crm_records SET updated_at = ? WHERE id = ?').run(now, id);
+      const created = db
+        .prepare('SELECT * FROM crm_interactions WHERE id = ?')
+        .get(Number(info.lastInsertRowid));
+      res.status(201).json({ interaction: created });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to save interaction' });
     }
   });
 
@@ -538,15 +912,21 @@ export async function startServer(options?: { port?: number; host?: string }) {
         res.status(404).json({ error: 'CRM record not found.' });
         return;
       }
-      const savedProvider = getSetting(db, 'ai_provider', 'gemini') as AiProvider;
-      const result = await runRealAiAnalysis(db, crm.business_id, savedProvider);
+      const savedProvider = parseAiProvider(getSetting(db, 'ai_provider', 'auto'), 'auto');
+      const result = await generateMultiFormatOffers(db, crm.business_id, savedProvider);
+      const combinedOffer = [
+        `[Telegram / WhatsApp]\n${result.offers.telegram_message}`,
+        `[Cold Email]\n${result.offers.cold_email}`,
+        `[Tech Audit]\n${result.offers.tech_audit_summary}`,
+        `[Detailed KP]\n${result.offers.detailed_proposal}`,
+      ].join('\n\n---\n\n');
       const now = new Date().toISOString();
       db.prepare('UPDATE crm_records SET offer_text = ?, updated_at = ? WHERE id = ?').run(
-        result.analysis.recommended_offer,
+        combinedOffer,
         now,
         id,
       );
-      res.json({ offer_text: result.analysis.recommended_offer, analysis: result.analysis });
+      res.json({ offer_text: combinedOffer, offers: result.offers, provider: result.provider, model: result.model });
     } catch (err) {
       if (err instanceof AiServiceError) {
         res.status(err.status).json({ code: err.code, error: err.message });
@@ -556,7 +936,7 @@ export async function startServer(options?: { port?: number; host?: string }) {
     }
   });
 
-  // Real Reports generated from SQLite
+  // Real Reports & Binary XLSX/PDF Exports
   app.get('/api/reports', (_req, res) => {
     try {
       const reports = db.prepare('SELECT * FROM reports ORDER BY id DESC').all();
@@ -625,6 +1005,65 @@ export async function startServer(options?: { port?: number; host?: string }) {
     }
   });
 
+  app.get('/api/export/xlsx', (req, res) => {
+    try {
+      const businesses = queryBusinesses(db, {
+        search: typeof req.query.search === 'string' ? req.query.search : undefined,
+        category: typeof req.query.category === 'string' ? req.query.category : undefined,
+        websiteStatus: typeof req.query.websiteStatus === 'string' ? req.query.websiteStatus : undefined,
+        priorityTier: typeof req.query.priorityTier === 'string' ? req.query.priorityTier : undefined,
+      });
+      const buf = buildBusinessesXlsxBuffer(businesses);
+      res.setHeader(
+        'Content-Type',
+        'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      );
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="leadhunter-export-${new Date().toISOString().slice(0, 10)}.xlsx"`,
+      );
+      res.send(buf);
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'XLSX export failed' });
+    }
+  });
+
+  app.get('/api/export/pdf', async (req, res) => {
+    try {
+      const businesses = queryBusinesses(db, {
+        search: typeof req.query.search === 'string' ? req.query.search : undefined,
+        category: typeof req.query.category === 'string' ? req.query.category : undefined,
+        websiteStatus: typeof req.query.websiteStatus === 'string' ? req.query.websiteStatus : undefined,
+        priorityTier: typeof req.query.priorityTier === 'string' ? req.query.priorityTier : undefined,
+      });
+      const buf = await buildDatabasePdfBuffer(db, businesses);
+      res.setHeader('Content-Type', 'application/pdf');
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="leadhunter-report-${new Date().toISOString().slice(0, 10)}.pdf"`,
+      );
+      res.send(buf);
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'PDF export failed' });
+    }
+  });
+
+  app.get('/api/export/business/:id/pdf', async (req, res) => {
+    try {
+      const id = Number(req.params.id);
+      if (!Number.isInteger(id) || id <= 0) {
+        res.status(400).json({ error: 'Invalid business ID.' });
+        return;
+      }
+      const buf = await buildSingleBusinessPdfBuffer(db, id);
+      res.setHeader('Content-Type', 'application/pdf');
+      res.setHeader('Content-Disposition', `attachment; filename="company-${id}-dossier.pdf"`);
+      res.send(buf);
+    } catch (err) {
+      res.status(404).json({ error: err instanceof Error ? err.message : 'Company PDF export failed' });
+    }
+  });
+
   // Market Intelligence
   app.get('/api/market-intelligence', (_req, res) => {
     try {
@@ -634,7 +1073,7 @@ export async function startServer(options?: { port?: number; host?: string }) {
     }
   });
 
-  // GeoLeadScraper Integration Status & Live Scraping Jobs
+  // GeoLeadScraper Integration Status + Headless & Extension Scraping Jobs
   app.get('/api/integrations/status', async (_req, res) => {
     try {
       const status = await checkIntegrationStatus(db);
@@ -759,6 +1198,34 @@ export async function startServer(options?: { port?: number; host?: string }) {
     }
   });
 
+  app.post('/api/search/headless', async (req, res) => {
+    try {
+      const body = req.body as {
+        engine?: SearchEngine;
+        city?: string;
+        categories?: string[];
+        limit?: number | null;
+        queuePipeline?: boolean;
+      };
+      const engine = body.engine;
+      if (engine !== 'overpass_osm' && engine !== 'serper_maps' && engine !== 'foursquare') {
+        res.status(400).json({ error: 'Specify headless engine: overpass_osm | serper_maps | foursquare' });
+        return;
+      }
+      const result = await runHeadlessCollectorJob(db, {
+        engine,
+        city: typeof body.city === 'string' ? body.city : '',
+        categories: Array.isArray(body.categories) ? body.categories : [],
+        limit: typeof body.limit === 'number' ? body.limit : 40,
+      });
+      const importedIds = result.results.flatMap((r) => r.commit.importedBusinessIds);
+      const queuedTasks = body.queuePipeline !== false ? enqueuePipelineForBusinesses(db, importedIds) : 0;
+      res.status(201).json({ ...result, queuedTasks });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Headless collection failed' });
+    }
+  });
+
   app.post('/api/search/jobs/:id/stop', (req, res) => {
     try {
       const id = Number(req.params.id);
@@ -778,17 +1245,280 @@ export async function startServer(options?: { port?: number; host?: string }) {
     }
   });
 
-  // Settings (only non-secret preferences + boolean status of server secrets)
+  // Automation Worker, Queue, Scheduled Jobs & Notifications
+  app.get('/api/automation/status', (_req, res) => {
+    try {
+      res.json(getAutomationStatus(db));
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load automation status' });
+    }
+  });
+
+  app.post('/api/automation/worker/toggle', (req, res) => {
+    try {
+      const next =
+        typeof req.body?.enabled === 'boolean' ? req.body.enabled : !isWorkerEnabled(db);
+      setWorkerEnabled(db, next);
+      res.json(getAutomationStatus(db));
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to toggle worker' });
+    }
+  });
+
+  app.post('/api/automation/tasks/retry-failed', (_req, res) => {
+    try {
+      const now = new Date().toISOString();
+      const info = db
+        .prepare(`
+          UPDATE task_queue
+          SET status = 'pending', attempts = 0, run_after = ?, last_error = NULL, updated_at = ?
+          WHERE status = 'failed'
+        `)
+        .run(now, now);
+      res.json({ retried: Number(info.changes) });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Retry failed' });
+    }
+  });
+
+  app.post('/api/automation/enqueue-batch', (req, res) => {
+    try {
+      const taskType = req.body?.taskType as TaskType | undefined;
+      const validTypes: TaskType[] = [
+        'audit_website',
+        'enrich_contacts',
+        'recalculate_score',
+        'ai_analyze',
+        'auto_pipeline_on_new_business',
+      ];
+      if (!taskType || !validTypes.includes(taskType)) {
+        res.status(400).json({ error: 'Invalid batch taskType.' });
+        return;
+      }
+
+      const limit = Math.min(Math.max(1, Number(req.body?.limit) || 25), 200);
+      let rows: Array<{ id: number }> = [];
+
+      if (taskType === 'audit_website') {
+        rows = db
+          .prepare('SELECT id FROM businesses WHERE website IS NOT NULL AND audit_score IS NULL ORDER BY id DESC LIMIT ?')
+          .all(limit) as Array<{ id: number }>;
+      } else if (taskType === 'ai_analyze') {
+        rows = db
+          .prepare(`
+            SELECT id FROM businesses
+            WHERE activity_status != 'closed_confirmed'
+              AND NOT EXISTS (SELECT 1 FROM ai_analyses aa WHERE aa.business_id = businesses.id)
+            ORDER BY COALESCE(lead_score, 0) DESC, id DESC
+            LIMIT ?
+          `)
+          .all(limit) as Array<{ id: number }>;
+      } else {
+        rows = db
+          .prepare('SELECT id FROM businesses ORDER BY id DESC LIMIT ?')
+          .all(limit) as Array<{ id: number }>;
+      }
+
+      let queued = 0;
+      db.exec('BEGIN');
+      try {
+        for (const r of rows) {
+          enqueueTask(db, taskType, r.id);
+          queued++;
+        }
+        db.exec('COMMIT');
+      } catch (err) {
+        db.exec('ROLLBACK');
+        throw err;
+      }
+
+      logActivity(db, 'info', 'worker', `Enqueued batch of ${queued} tasks (${taskType})`);
+      res.status(201).json({ queued, taskType });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Batch enqueue failed' });
+    }
+  });
+
+  app.get('/api/automation/schedules', (_req, res) => {
+    try {
+      const schedules = db.prepare('SELECT * FROM scheduled_jobs ORDER BY id DESC').all();
+      res.json({ schedules });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load schedules' });
+    }
+  });
+
+  app.post('/api/automation/schedules', (req, res) => {
+    try {
+      const body = req.body as {
+        name?: string;
+        engine?: SearchEngine;
+        city?: string;
+        categories?: string[];
+        platform?: GeoPlatform;
+        limit_count?: number;
+        interval_minutes?: number;
+        options?: Record<string, boolean>;
+      };
+      const name = typeof body.name === 'string' && body.name.trim() ? body.name.trim() : '';
+      const city = typeof body.city === 'string' && body.city.trim() ? body.city.trim() : '';
+      const categories = Array.isArray(body.categories) ? body.categories.filter(Boolean) : [];
+      const engine: SearchEngine =
+        body.engine && ['geoleadscraper', 'overpass_osm', 'serper_maps', 'foursquare'].includes(body.engine)
+          ? body.engine
+          : 'overpass_osm';
+      if (!name || !city || categories.length === 0) {
+        res.status(400).json({ error: 'Name, city, and at least one category are required.' });
+        return;
+      }
+      const intervalMinutes = Math.max(5, Math.min(43200, Math.round(Number(body.interval_minutes) || 1440)));
+      const limitCount = Math.max(5, Math.min(200, Math.round(Number(body.limit_count) || 40)));
+      const platform: GeoPlatform =
+        body.platform && ['google_maps', 'yandex_maps', 'gis'].includes(body.platform)
+          ? body.platform
+          : 'google_maps';
+
+      const now = new Date();
+      const nextRun = new Date(now.getTime() + intervalMinutes * 60_000).toISOString();
+      const info = db
+        .prepare(`
+          INSERT INTO scheduled_jobs (
+            name, engine, city, categories_json, platform, limit_count,
+            interval_minutes, options_json, enabled, last_run_at, next_run_at,
+            created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, NULL, ?, ?, ?)
+        `)
+        .run(
+          name,
+          engine,
+          city,
+          JSON.stringify(categories),
+          platform,
+          limitCount,
+          intervalMinutes,
+          JSON.stringify(body.options || { enrichMissingContacts: true, runWebsiteAudit: true, updateLeadScores: true }),
+          nextRun,
+          now.toISOString(),
+          now.toISOString(),
+        );
+      const created = db.prepare('SELECT * FROM scheduled_jobs WHERE id = ?').get(Number(info.lastInsertRowid));
+      res.status(201).json({ schedule: created });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to create schedule' });
+    }
+  });
+
+  app.patch('/api/automation/schedules/:id', (req, res) => {
+    try {
+      const id = Number(req.params.id);
+      const existing = db.prepare('SELECT * FROM scheduled_jobs WHERE id = ?').get(id) as
+        | { enabled: number }
+        | undefined;
+      if (!existing) {
+        res.status(404).json({ error: 'Schedule not found.' });
+        return;
+      }
+      const nextEnabled =
+        typeof req.body?.enabled === 'boolean' ? (req.body.enabled ? 1 : 0) : existing.enabled ? 0 : 1;
+      db.prepare('UPDATE scheduled_jobs SET enabled = ?, updated_at = ? WHERE id = ?').run(
+        nextEnabled,
+        new Date().toISOString(),
+        id,
+      );
+      res.json({ schedule: db.prepare('SELECT * FROM scheduled_jobs WHERE id = ?').get(id) });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to update schedule' });
+    }
+  });
+
+  app.delete('/api/automation/schedules/:id', (req, res) => {
+    try {
+      const id = Number(req.params.id);
+      db.prepare('DELETE FROM scheduled_jobs WHERE id = ?').run(id);
+      res.json({ deleted: true });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to delete schedule' });
+    }
+  });
+
+  app.post('/api/automation/schedules/:id/run-now', async (req, res) => {
+    try {
+      const id = Number(req.params.id);
+      const result = await runScheduledJobNow(db, id);
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to execute schedule' });
+    }
+  });
+
+  app.post('/api/automation/test-telegram', async (_req, res) => {
+    try {
+      const result = await sendTelegramAlert(
+        db,
+        '✅ LeadHunter / Buildly Analytics: тестовое уведомление Telegram подключено и работает.',
+      );
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Telegram test failed' });
+    }
+  });
+
+  app.post('/api/automation/test-webhook', async (_req, res) => {
+    try {
+      const result = await sendWebhookEvent(db, 'test_connection', {
+        app: 'LeadHunter / Buildly Analytics',
+        ok: true,
+      });
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Webhook test failed' });
+    }
+  });
+
+  // Encrypted Secrets Vault (Masked-only responses!)
+  app.get('/api/settings/secrets', (_req, res) => {
+    try {
+      res.json({ secrets: listSecretsStatus(db) });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to read secrets status' });
+    }
+  });
+
+  app.put('/api/settings/secrets', (req, res) => {
+    try {
+      const body = req.body as { secrets?: Record<string, string> };
+      const updates = body?.secrets && typeof body.secrets === 'object' ? body.secrets : {};
+      for (const [keyName, value] of Object.entries(updates)) {
+        if (!isSupportedSecretKey(keyName) || typeof value !== 'string') continue;
+        const trimmed = value.trim();
+        if (!trimmed) continue;
+        setEncryptedSecret(db, keyName, trimmed);
+      }
+      logActivity(db, 'info', 'security', 'Encrypted secrets updated via Settings UI');
+      res.json({ secrets: listSecretsStatus(db), providers: getProviderAvailability(db) });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to save secrets' });
+    }
+  });
+
+  app.delete('/api/settings/secrets/:keyName', (req, res) => {
+    try {
+      const { keyName } = req.params;
+      if (!isSupportedSecretKey(keyName)) {
+        res.status(400).json({ error: 'Unsupported secret key name.' });
+        return;
+      }
+      deleteEncryptedSecret(db, keyName);
+      res.json({ secrets: listSecretsStatus(db), providers: getProviderAvailability(db) });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to delete secret' });
+    }
+  });
+
+  // Settings & Database Maintenance
   app.get('/api/settings', (_req, res) => {
     try {
-      res.json({
-        workspaceName: getSetting(db, 'workspace_name', 'Lead Operations'),
-        aiProvider: getSetting(db, 'ai_provider', 'gemini'),
-        weakWebsiteThreshold: Number(getSetting(db, 'weak_website_threshold', '60')) || 60,
-        geoleadscraperBackendUrl: getGeoLeadScraperBackendUrl(db),
-        geoleadscraperMcpPath: resolveMcpServerPath(db),
-        providers: getProviderAvailability(),
-      });
+      res.json(buildSettingsSnapshot(db));
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load settings' });
     }
@@ -796,36 +1526,93 @@ export async function startServer(options?: { port?: number; host?: string }) {
 
   app.put('/api/settings', (req, res) => {
     try {
-      const {
-        workspaceName,
-        aiProvider,
-        weakWebsiteThreshold,
-        geoleadscraperBackendUrl,
-        geoleadscraperMcpPath,
-      } = req.body as {
+      const body = req.body as {
         workspaceName?: string;
         aiProvider?: string;
+        aiModels?: Partial<Record<ConcreteAiProvider, string>>;
         weakWebsiteThreshold?: number;
+        minAutoAiScore?: number;
+        aiRpmDelayMs?: number;
+        autoPipelineOnImport?: boolean;
+        workerEnabled?: boolean;
+        scoringWeights?: {
+          need?: number;
+          commercial?: number;
+          activity?: number;
+          contactability?: number;
+          priorityAMin?: number;
+          priorityBMin?: number;
+        };
         geoleadscraperBackendUrl?: string;
         geoleadscraperMcpPath?: string;
       };
-      if (typeof workspaceName === 'string' && workspaceName.trim()) {
-        setSetting(db, 'workspace_name', workspaceName.trim());
+
+      if (typeof body.workspaceName === 'string' && body.workspaceName.trim()) {
+        setSetting(db, 'workspace_name', body.workspaceName.trim());
       }
-      if (aiProvider === 'gemini' || aiProvider === 'groq') {
-        setSetting(db, 'ai_provider', aiProvider);
+      if (body.aiProvider && (ALLOWED_AI_PROVIDERS as string[]).includes(body.aiProvider)) {
+        setSetting(db, 'ai_provider', body.aiProvider);
+      }
+      if (body.aiModels && typeof body.aiModels === 'object') {
+        for (const prov of ['gemini', 'groq', 'openrouter', 'ollama'] as ConcreteAiProvider[]) {
+          const val = body.aiModels[prov];
+          if (typeof val === 'string' && val.trim()) {
+            setSetting(db, `ai_model_${prov}`, val.trim());
+          }
+        }
       }
       if (
-        typeof weakWebsiteThreshold === 'number' &&
-        Number.isFinite(weakWebsiteThreshold) &&
-        weakWebsiteThreshold >= 10 &&
-        weakWebsiteThreshold <= 95
+        typeof body.weakWebsiteThreshold === 'number' &&
+        Number.isFinite(body.weakWebsiteThreshold) &&
+        body.weakWebsiteThreshold >= 10 &&
+        body.weakWebsiteThreshold <= 95
       ) {
-        setSetting(db, 'weak_website_threshold', String(Math.round(weakWebsiteThreshold)));
+        setSetting(db, 'weak_website_threshold', String(Math.round(body.weakWebsiteThreshold)));
       }
-      if (typeof geoleadscraperBackendUrl === 'string' && geoleadscraperBackendUrl.trim()) {
+      if (
+        typeof body.minAutoAiScore === 'number' &&
+        Number.isFinite(body.minAutoAiScore) &&
+        body.minAutoAiScore >= 0 &&
+        body.minAutoAiScore <= 100
+      ) {
+        setSetting(db, 'min_auto_ai_score', String(Math.round(body.minAutoAiScore)));
+      }
+      if (
+        typeof body.aiRpmDelayMs === 'number' &&
+        Number.isFinite(body.aiRpmDelayMs) &&
+        body.aiRpmDelayMs >= 500 &&
+        body.aiRpmDelayMs <= 60000
+      ) {
+        setSetting(db, 'ai_rpm_delay_ms', String(Math.round(body.aiRpmDelayMs)));
+      }
+      if (typeof body.autoPipelineOnImport === 'boolean') {
+        setSetting(db, 'auto_pipeline_on_import', body.autoPipelineOnImport ? '1' : '0');
+      }
+      if (typeof body.workerEnabled === 'boolean') {
+        setWorkerEnabled(db, body.workerEnabled);
+      }
+      if (body.scoringWeights && typeof body.scoringWeights === 'object') {
+        const w = body.scoringWeights;
+        if (typeof w.need === 'number' && w.need >= 0) setSetting(db, 'score_weight_need', String(Math.round(w.need)));
+        if (typeof w.commercial === 'number' && w.commercial >= 0) {
+          setSetting(db, 'score_weight_commercial', String(Math.round(w.commercial)));
+        }
+        if (typeof w.activity === 'number' && w.activity >= 0) {
+          setSetting(db, 'score_weight_activity', String(Math.round(w.activity)));
+        }
+        if (typeof w.contactability === 'number' && w.contactability >= 0) {
+          setSetting(db, 'score_weight_contactability', String(Math.round(w.contactability)));
+        }
+        if (typeof w.priorityAMin === 'number' && w.priorityAMin >= 50 && w.priorityAMin <= 100) {
+          setSetting(db, 'priority_a_min', String(Math.round(w.priorityAMin)));
+        }
+        if (typeof w.priorityBMin === 'number' && w.priorityBMin >= 20 && w.priorityBMin <= 99) {
+          setSetting(db, 'priority_b_min', String(Math.round(w.priorityBMin)));
+        }
+      }
+      if (typeof body.geoleadscraperBackendUrl === 'string' && body.geoleadscraperBackendUrl.trim()) {
         try {
-          const parsed = new URL(geoleadscraperBackendUrl.trim());
+          const parsed = new URL(body.geoleadscraperBackendUrl.trim());
           if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
             res.status(400).json({ error: 'GeoLeadScraper Backend URL must use http or https.' });
             return;
@@ -836,200 +1623,51 @@ export async function startServer(options?: { port?: number; host?: string }) {
           return;
         }
       }
-      if (typeof geoleadscraperMcpPath === 'string') {
-        setSetting(db, 'geoleadscraper_mcp_path', geoleadscraperMcpPath.trim());
+      if (typeof body.geoleadscraperMcpPath === 'string') {
+        setSetting(db, 'geoleadscraper_mcp_path', body.geoleadscraperMcpPath.trim());
       }
-      res.json({
-        workspaceName: getSetting(db, 'workspace_name', 'Lead Operations'),
-        aiProvider: getSetting(db, 'ai_provider', 'gemini'),
-        weakWebsiteThreshold: Number(getSetting(db, 'weak_website_threshold', '60')) || 60,
-        geoleadscraperBackendUrl: getGeoLeadScraperBackendUrl(db),
-        geoleadscraperMcpPath: resolveMcpServerPath(db),
-        providers: getProviderAvailability(),
-      });
+
+      res.json(buildSettingsSnapshot(db));
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to save settings' });
     }
   });
 
-  // Multi-Source Scraping Engine routes
-  app.get('/api/businesses/:id/sources', (req, res) => {
+  app.get('/api/database/backup', (_req, res) => {
     try {
-      const id = Number(req.params.id);
-      if (!Number.isInteger(id) || id <= 0) {
-        res.status(400).json({ error: 'Invalid business ID.' });
+      db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+      const dbFile = getDbPath();
+      if (!fs.existsSync(dbFile)) {
+        res.status(404).json({ error: 'SQLite database file not found.' });
         return;
       }
-      const sources = getBusinessSources(db, id);
-      res.json({ sources });
+      res.download(dbFile, `buildly-backup-${new Date().toISOString().slice(0, 10)}.db`);
     } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load sources' });
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Database backup failed' });
     }
   });
 
-  app.get('/api/engine/sources', async (req, res) => {
+  app.post('/api/database/integrity-check', (_req, res) => {
     try {
-      const refresh = req.query.refresh === '1';
-      const status = await multiEngine.getAllSourcesStatus(refresh);
-      res.json(status);
+      const rows = db.prepare('PRAGMA integrity_check').all() as Array<{ integrity_check: string }>;
+      const result = rows.map((r) => r.integrity_check);
+      const ok = result.length === 1 && result[0] === 'ok';
+      const pageCount = (db.prepare('PRAGMA page_count').get() as { page_count: number }).page_count;
+      const dbFile = getDbPath();
+      const sizeBytes = fs.existsSync(dbFile) ? fs.statSync(dbFile).size : 0;
+      res.json({ ok, result, pageCount, sizeBytes });
     } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to check source status' });
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Integrity check failed' });
     }
   });
 
-  app.get('/api/engine/batches', (_req, res) => {
-    try {
-      res.json({
-        batches: multiEngine.listBatches(),
-        jobs: multiEngine.listJobs(),
-      });
-    } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load batches' });
-    }
-  });
-
-  app.get('/api/engine/jobs/:id', (req, res) => {
-    try {
-      const id = Number(req.params.id);
-      if (!Number.isInteger(id) || id <= 0) {
-        res.status(400).json({ error: 'Invalid job ID.' });
-        return;
-      }
-      res.json(multiEngine.getJobDetails(id));
-    } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load job details' });
-    }
-  });
-
-  app.post('/api/engine/batches', (req, res) => {
-    try {
-      const body = req.body as {
-        countries?: string[];
-        cities?: string[];
-        categories?: string[];
-        sources?: SourceId[];
-        perSourceLimit?: number;
-        totalLimit?: number | null;
-        maxConcurrency?: number;
-        options?: Partial<BatchOptions>;
-      };
-      const result = multiEngine.createBatch({
-        countries: Array.isArray(body.countries) ? body.countries : [],
-        cities: Array.isArray(body.cities) ? body.cities : [],
-        categories: Array.isArray(body.categories) ? body.categories : [],
-        sources: Array.isArray(body.sources) ? body.sources : [],
-        perSourceLimit: typeof body.perSourceLimit === 'number' ? body.perSourceLimit : 30,
-        totalLimit: typeof body.totalLimit === 'number' ? body.totalLimit : null,
-        maxConcurrency: typeof body.maxConcurrency === 'number' ? body.maxConcurrency : 2,
-        options: {
-          enrichMissingContacts: Boolean(body.options?.enrichMissingContacts),
-          runWebsiteAudit: Boolean(body.options?.runWebsiteAudit),
-          runAiAnalysis: Boolean(body.options?.runAiAnalysis),
-          updateLeadScores: Boolean(body.options?.updateLeadScores),
-        },
-      });
-      res.status(201).json(result);
-    } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to create search batch' });
-    }
-  });
-
-  app.post('/api/engine/batches/:batchId/pause', (req, res) => {
-    try {
-      multiEngine.pauseBatch(req.params.batchId);
-      res.json({ ok: true });
-    } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : 'Pause failed' });
-    }
-  });
-
-  app.post('/api/engine/batches/:batchId/resume', (req, res) => {
-    try {
-      multiEngine.resumeBatch(req.params.batchId);
-      res.json({ ok: true });
-    } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : 'Resume failed' });
-    }
-  });
-
-  app.post('/api/engine/batches/:batchId/cancel', async (req, res) => {
-    try {
-      await multiEngine.cancelBatch(req.params.batchId);
-      res.json({ ok: true });
-    } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : 'Cancel failed' });
-    }
-  });
-
-  app.post('/api/engine/batches/:batchId/retry', (req, res) => {
-    try {
-      const retried = multiEngine.retryFailedInBatch(req.params.batchId);
-      res.json({ retried });
-    } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : 'Retry failed' });
-    }
-  });
-
-  // Chat Miner Archive Import (WhatsApp / Telegram / Signal / Messenger / Instagram)
-  app.post('/api/chat-import/preview', (req, res) => {
-    try {
-      const { filename, content, platform, defaultCity, defaultCategory } = req.body as {
-        filename?: string;
-        content?: string;
-        platform?: ChatPlatform;
-        defaultCity?: string;
-        defaultCategory?: string;
-      };
-      if (!filename || !content) {
-        res.status(400).json({ error: 'Filename and chat export content are required.' });
-        return;
-      }
-      const parsed = parseChatArchiveContent(
-        filename,
-        content,
-        platform || 'auto',
-        defaultCity,
-        defaultCategory,
-      );
-      res.json(parsed);
-    } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to parse chat archive' });
-    }
-  });
-
-  app.post('/api/chat-import/commit', (req, res) => {
-    try {
-      const { filename, content, platform, defaultCity, defaultCategory } = req.body as {
-        filename?: string;
-        content?: string;
-        platform?: ChatPlatform;
-        defaultCity?: string;
-        defaultCategory?: string;
-      };
-      if (!filename || !content) {
-        res.status(400).json({ error: 'Filename and chat export content are required.' });
-        return;
-      }
-      const parsed = parseChatArchiveContent(
-        filename,
-        content,
-        platform || 'auto',
-        defaultCity,
-        defaultCategory,
-      );
-      const result = mergeAndImportLeads(db, null, parsed.leads);
-      res.json({ ...result, platform: parsed.platform, uniqueSenders: parsed.uniqueSenders });
-    } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'Chat archive commit failed' });
-    }
-  });
-
-  // Vite middleware in dev or static dist in production / Electron
-  const appRoot = process.env.LEADHUNTER_APP_ROOT || process.cwd();
+  // Vite middleware in dev or static dist in production
+  const appRoot = process.env.LEADHUNTER_APP_ROOT
+    ? path.resolve(process.env.LEADHUNTER_APP_ROOT)
+    : process.cwd();
   const distPath = path.resolve(appRoot, 'dist');
   const isProd =
-    (process.env.NODE_ENV === 'production' || process.env.LEADHUNTER_EMBEDDED === '1') &&
-    fs.existsSync(distPath);
+    process.env.NODE_ENV === 'production' && fs.existsSync(path.join(distPath, 'index.html'));
 
   if (isProd) {
     app.use(express.static(distPath));
@@ -1045,39 +1683,42 @@ export async function startServer(options?: { port?: number; host?: string }) {
     app.use(vite.middlewares);
   }
 
-  const port = options?.port ?? (Number(process.env.PORT) || 3000);
-  const host = options?.host ?? '0.0.0.0';
-  const server = await new Promise<import('node:http').Server>((resolve, reject) => {
-    const srv = app.listen(port, host, () => resolve(srv));
+  const targetPort = options.port ?? (Number(process.env.PORT) || 3000);
+  const targetHost = options.host ?? '0.0.0.0';
+
+  const httpServer = await new Promise<Server>((resolve, reject) => {
+    const srv = app.listen(targetPort, targetHost, () => resolve(srv));
     srv.once('error', reject);
   });
 
-  const addr = server.address();
-  const boundPort = typeof addr === 'object' && addr ? addr.port : port;
+  const addr = httpServer.address();
+  const boundPort =
+    typeof addr === 'object' && addr !== null ? (addr as AddressInfo).port : targetPort;
+
+  console.log(`Buildly server running on http://${targetHost}:${boundPort}`);
+
   const shutdown = () => {
-    multiEngine.shutdown();
-    server.closeAllConnections?.();
-    server.close();
+    stopScheduler();
+    stopWorker();
+    try {
+      httpServer.closeAllConnections?.();
+    } catch {
+      // ignore if unsupported
+    }
+    try {
+      httpServer.close();
+    } catch {
+      // ignore already closed
+    }
     closeDb();
   };
 
-  return { app, server, port: boundPort, shutdown };
+  return { port: boundPort, server: httpServer, shutdown };
 }
 
 if (process.env.LEADHUNTER_EMBEDDED !== '1') {
-  startServer()
-    .then(({ server, port, shutdown }) => {
-      console.log(`Buildly server running on http://0.0.0.0:${port}`);
-      const gracefulShutdown = () => {
-        shutdown();
-        server.close(() => process.exit(0));
-      };
-      process.once('SIGINT', gracefulShutdown);
-      process.once('SIGTERM', gracefulShutdown);
-    })
-    .catch((err) => {
-      console.error('Failed to start server:', err);
-      process.exit(1);
-    });
+  startServer().catch((err) => {
+    console.error('Failed to start server:', err);
+    process.exit(1);
+  });
 }
-

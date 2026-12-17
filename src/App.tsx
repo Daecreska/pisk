@@ -1,12 +1,18 @@
 import { useCallback, useEffect, useState } from 'react';
 import { AlertCircle, CheckCircle2, Download, Upload, X } from 'lucide-react';
+import { AiRecommendationsView } from './components/AiRecommendationsView';
+import { AutomationView } from './components/AutomationView';
 import { CategoryPerformanceChart } from './components/CategoryPerformanceChart';
+import { CompetitorAnalysisView } from './components/CompetitorAnalysisView';
 import { ImportView } from './components/ImportView';
+import { IntegrationStatusView } from './components/IntegrationStatusView';
 import { KpiRow } from './components/KpiRow';
 import { LeadsTable } from './components/LeadsTable';
 import { BusinessDetailModal, BusinessFormModal } from './components/Modals';
 import { PipelineReadinessCard } from './components/PipelineReadinessCard';
 import { RecentAiAnalysesSection } from './components/RecentAiAnalysesSection';
+import { SearchCompaniesView, type SearchPrefill } from './components/SearchCompaniesView';
+import { SearchHistoryView } from './components/SearchHistoryView';
 import {
   AiAnalysisView,
   CrmView,
@@ -15,29 +21,22 @@ import {
   SettingsView,
   WebsiteAuditView,
 } from './components/SecondaryViews';
-import { IntegrationStatusView } from './components/IntegrationStatusView';
-import {
-  SearchCompaniesView,
-  type BatchCreateInput,
-  type SearchPrefill,
-} from './components/SearchCompaniesView';
-import { SearchHistoryView } from './components/SearchHistoryView';
 import { Sidebar } from './components/Sidebar';
 import { TopBar } from './components/TopBar';
 import { WebsiteBreakdownCard } from './components/WebsiteBreakdownCard';
 import type {
   AiAnalysisRecord,
+  AiProvider,
+  AutomationStatusPayload,
   BusinessRecord,
   CrmRecord,
   DashboardPayload,
-  EngineRuntimeDiagnostics,
-  EngineSourceAvailability,
-  EngineSourceJobRecord,
+  GeoPlatform,
   IntegrationStatusPayload,
   NavSection,
   ReportRecord,
   SavedPreset,
-  SearchBatchRecord,
+  SearchEngine,
   SearchJobRecord,
   SettingsPayload,
   WebsiteAuditRecord,
@@ -102,18 +101,18 @@ export default function App() {
     categories: [],
   });
   const [searchJobs, setSearchJobs] = useState<SearchJobRecord[]>([]);
-  const [engineSources, setEngineSources] = useState<EngineSourceAvailability[]>([]);
-  const [engineDiagnostics, setEngineDiagnostics] = useState<EngineRuntimeDiagnostics | null>(null);
-  const [engineBatches, setEngineBatches] = useState<SearchBatchRecord[]>([]);
-  const [engineJobs, setEngineJobs] = useState<EngineSourceJobRecord[]>([]);
+  const [activeBatchId, setActiveBatchId] = useState<string | null>(null);
   const [integrationStatus, setIntegrationStatus] = useState<IntegrationStatusPayload | null>(null);
   const [checkingIntegrations, setCheckingIntegrations] = useState(false);
   const [searchPrefill, setSearchPrefill] = useState<SearchPrefill | null>(null);
+  const [automationStatus, setAutomationStatus] = useState<AutomationStatusPayload | null>(null);
+  const [refreshSignal, setRefreshSignal] = useState(0);
 
   // Query filters for Leads Database & Dashboard table
   const [searchQuery, setSearchQuery] = useState('');
   const [categoryFilter, setCategoryFilter] = useState('All');
   const [statusFilter, setStatusFilter] = useState('All');
+  const [priorityFilter, setPriorityFilter] = useState('All');
   const [sortBy, setSortBy] = useState('created_at');
   const [sortDir, setSortDir] = useState<'asc' | 'desc'>('desc');
 
@@ -129,23 +128,26 @@ export default function App() {
   const [editingBusiness, setEditingBusiness] = useState<BusinessRecord | null>(null);
   const [inspectedBusinessId, setInspectedBusinessId] = useState<number | null>(null);
 
-  const recheckIntegrations = useCallback(async (forceRefresh = false) => {
+  const recheckIntegrations = useCallback(async () => {
     setCheckingIntegrations(true);
     try {
-      const [intRes, engRes] = await Promise.all([
-        fetch('/api/integrations/status'),
-        fetch(`/api/engine/sources${forceRefresh ? '?refresh=1' : ''}`),
-      ]);
-      if (intRes.ok) {
-        setIntegrationStatus(await intRes.json());
-      }
-      if (engRes.ok) {
-        const engData = await engRes.json();
-        setEngineSources(engData.sources ?? []);
-        setEngineDiagnostics(engData.diagnostics ?? null);
+      const res = await fetch('/api/integrations/status');
+      if (res.ok) {
+        setIntegrationStatus(await res.json());
       }
     } finally {
       setCheckingIntegrations(false);
+    }
+  }, []);
+
+  const loadAutomation = useCallback(async () => {
+    try {
+      const res = await fetch('/api/automation/status');
+      if (res.ok) {
+        setAutomationStatus((await res.json()) as AutomationStatusPayload);
+      }
+    } catch {
+      // ignore transient error
     }
   }, []);
 
@@ -155,6 +157,7 @@ export default function App() {
         search: searchQuery,
         category: categoryFilter,
         websiteStatus: statusFilter,
+        priorityTier: priorityFilter,
         sortBy,
         sortDir,
       });
@@ -170,7 +173,7 @@ export default function App() {
         setRes,
         presetRes,
         jobsRes,
-        engineBatchesRes,
+        autoRes,
       ] = await Promise.all([
         fetch('/api/dashboard'),
         fetch(`/api/businesses?${params.toString()}`),
@@ -182,7 +185,7 @@ export default function App() {
         fetch('/api/settings'),
         fetch('/api/search/presets'),
         fetch('/api/search/jobs'),
-        fetch('/api/engine/batches'),
+        fetch('/api/automation/status'),
       ]);
 
       if (dashRes.ok) setDashboard(await dashRes.json());
@@ -216,11 +219,10 @@ export default function App() {
         const jData = await jobsRes.json();
         setSearchJobs(jData.jobs ?? []);
       }
-      if (engineBatchesRes.ok) {
-        const ebData = await engineBatchesRes.json();
-        setEngineBatches(ebData.batches ?? []);
-        setEngineJobs(ebData.jobs ?? []);
+      if (autoRes.ok) {
+        setAutomationStatus((await autoRes.json()) as AutomationStatusPayload);
       }
+      setRefreshSignal((s) => s + 1);
     } catch (err) {
       setFeedback({
         type: 'error',
@@ -229,7 +231,7 @@ export default function App() {
     } finally {
       setLoading(false);
     }
-  }, [searchQuery, categoryFilter, statusFilter, sortBy, sortDir]);
+  }, [searchQuery, categoryFilter, statusFilter, priorityFilter, sortBy, sortDir]);
 
   useEffect(() => {
     void loadAll();
@@ -245,80 +247,41 @@ export default function App() {
     }
   }, [activeSection, integrationStatus, recheckIntegrations]);
 
-  const hasActiveJobs =
-    searchJobs.some((j) =>
-      [
-        'initializing',
-        'connecting',
-        'waiting_extension',
-        'collecting',
-        'enriching',
-        'importing',
-        'post_processing',
-      ].includes(j.status),
-    ) ||
-    engineBatches.some((b) => b.status === 'running') ||
-    engineJobs.some((j) =>
-      ['queued', 'initializing', 'connecting', 'collecting', 'importing', 'post_processing'].includes(
-        j.status,
-      ),
-    );
+  const hasActiveJobs = searchJobs.some((j) =>
+    [
+      'initializing',
+      'connecting',
+      'waiting_extension',
+      'collecting',
+      'enriching',
+      'importing',
+      'post_processing',
+    ].includes(j.status),
+  );
 
   useEffect(() => {
     if (!hasActiveJobs) return;
     const timer = setInterval(async () => {
       try {
-        const [legacyRes, engineRes] = await Promise.all([
-          fetch('/api/search/jobs'),
-          fetch('/api/engine/batches'),
-        ]);
-        let stillRunning = false;
-
-        if (legacyRes.ok) {
-          const data = (await legacyRes.json()) as { jobs: SearchJobRecord[] };
-          const nextJobs = data.jobs ?? [];
-          setSearchJobs(nextJobs);
-          if (
-            nextJobs.some((j) =>
-              [
-                'initializing',
-                'connecting',
-                'waiting_extension',
-                'collecting',
-                'enriching',
-                'importing',
-                'post_processing',
-              ].includes(j.status),
-            )
-          ) {
-            stillRunning = true;
-          }
-        }
-
-        if (engineRes.ok) {
-          const engData = (await engineRes.json()) as {
-            batches: SearchBatchRecord[];
-            jobs: EngineSourceJobRecord[];
-          };
-          const nextBatches = engData.batches ?? [];
-          const nextEngJobs = engData.jobs ?? [];
-          setEngineBatches(nextBatches);
-          setEngineJobs(nextEngJobs);
-          if (
-            nextBatches.some((b) => b.status === 'running') ||
-            nextEngJobs.some((j) =>
-              ['queued', 'initializing', 'connecting', 'collecting', 'importing', 'post_processing'].includes(
-                j.status,
-              ),
-            )
-          ) {
-            stillRunning = true;
-          }
-        }
-
+        const res = await fetch('/api/search/jobs');
+        if (!res.ok) return;
+        const data = (await res.json()) as { jobs: SearchJobRecord[] };
+        const nextJobs = data.jobs ?? [];
+        setSearchJobs(nextJobs);
+        const stillRunning = nextJobs.some((j) =>
+          [
+            'initializing',
+            'connecting',
+            'waiting_extension',
+            'collecting',
+            'enriching',
+            'importing',
+            'post_processing',
+          ].includes(j.status),
+        );
         if (!stillRunning) {
           await loadAll();
-          await recheckIntegrations(false);
+          await recheckIntegrations();
         }
       } catch {
         // ignore transient poll error
@@ -326,6 +289,17 @@ export default function App() {
     }, 2000);
     return () => clearInterval(timer);
   }, [hasActiveJobs, loadAll, recheckIntegrations]);
+
+  const hasQueueWork =
+    (automationStatus?.counts.pending ?? 0) > 0 || (automationStatus?.counts.running ?? 0) > 0;
+
+  useEffect(() => {
+    if (activeSection !== 'automation' && !hasQueueWork) return;
+    const timer = setInterval(() => {
+      void loadAutomation();
+    }, 3000);
+    return () => clearInterval(timer);
+  }, [activeSection, hasQueueWork, loadAutomation]);
 
   const handleSortChange = (col: string) => {
     if (sortBy === col) {
@@ -408,7 +382,8 @@ export default function App() {
 
   const handleRunAiAnalysis = async (
     businessId: number,
-    providerOverride?: 'gemini' | 'groq',
+    providerOverride?: AiProvider,
+    model?: string,
   ) => {
     setBusyActionId(`analyze-${businessId}`);
     setFeedback(null);
@@ -416,7 +391,10 @@ export default function App() {
       const res = await fetch(`/api/ai/analyze/${businessId}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ provider: providerOverride ?? settings?.aiProvider ?? 'gemini' }),
+        body: JSON.stringify({
+          provider: providerOverride ?? settings?.aiProvider ?? 'auto',
+          model,
+        }),
       });
       const data = await res.json();
       if (!res.ok) {
@@ -433,11 +411,68 @@ export default function App() {
     }
   };
 
-  const handleAddToCrm = async (businessId: number) => {
+  const handleEnrichBusiness = async (businessId: number) => {
+    setBusyActionId(`enrich-${businessId}`);
+    setFeedback(null);
+    try {
+      const res = await fetch(`/api/businesses/${businessId}/enrich`, { method: 'POST' });
+      const data = await res.json();
+      if (!res.ok) {
+        setFeedback({ type: 'error', message: data.error || 'Contact enrichment failed.' });
+        return;
+      }
+      const enr = data.enrichment as
+        | { websiteFound?: string | null; emailsFound?: string[]; socialsFound?: string[] }
+        | undefined;
+      const added =
+        (enr?.emailsFound?.length ?? 0) +
+        (enr?.socialsFound?.length ?? 0) +
+        (enr?.websiteFound ? 1 : 0);
+      setFeedback({
+        type: 'success',
+        message: `Обогащение завершено: найдено новых данных ${added}.`,
+      });
+      await loadAll();
+    } finally {
+      setBusyActionId(null);
+    }
+  };
+
+  const handleRecalculateScore = async (businessId: number) => {
+    setBusyActionId(`score-${businessId}`);
+    try {
+      const res = await fetch(`/api/scoring/recalculate/${businessId}`, { method: 'POST' });
+      if (res.ok) {
+        await loadAll();
+      }
+    } finally {
+      setBusyActionId(null);
+    }
+  };
+
+  const handleRecalculateAll = async () => {
+    const res = await fetch('/api/scoring/recalculate-all', { method: 'POST' });
+    const data = await res.json();
+    if (!res.ok) {
+      setFeedback({ type: 'error', message: data.error || 'Recalculation failed.' });
+      return;
+    }
+    setFeedback({
+      type: 'success',
+      message: `Скоринг пересчитан для ${data.updated} компаний (A: ${data.tierCounts.A}, B: ${data.tierCounts.B}, C: ${data.tierCounts.C}).`,
+    });
+    await loadAll();
+  };
+
+  const handleAddToCrm = async (businessId: number, offerText?: string) => {
     const res = await fetch('/api/crm', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ business_id: businessId, stage: 'New' }),
+      body: JSON.stringify({
+        business_id: businessId,
+        stage: 'New',
+        offer_text: offerText ?? '',
+      }),
     });
     const data = await res.json();
     if (!res.ok) {
@@ -450,7 +485,7 @@ export default function App() {
 
   const handleUpdateCrm = async (
     id: number,
-    patch: Partial<Pick<CrmRecord, 'stage' | 'notes' | 'follow_up_date'>>,
+    patch: Partial<Pick<CrmRecord, 'stage' | 'notes' | 'offer_text' | 'follow_up_date'>>,
   ) => {
     const res = await fetch(`/api/crm/${id}`, {
       method: 'PATCH',
@@ -484,7 +519,7 @@ export default function App() {
         setFeedback({ type: 'error', message: data.error || 'Failed to generate offer.' });
         return;
       }
-      setFeedback({ type: 'success', message: 'Оффер сгенерирован и сохранён в SQLite.' });
+      setFeedback({ type: 'success', message: 'Оффер (4 формата) сгенерирован и сохранён в SQLite.' });
       await loadAll();
     } finally {
       setBusyActionId(null);
@@ -513,13 +548,7 @@ export default function App() {
     }
   };
 
-  const handleSaveSettings = async (next: {
-    workspaceName: string;
-    aiProvider: 'gemini' | 'groq';
-    weakWebsiteThreshold: number;
-    geoleadscraperBackendUrl: string;
-    geoleadscraperMcpPath: string;
-  }) => {
+  const handleSaveSettings = async (next: Partial<SettingsPayload>) => {
     const res = await fetch('/api/settings', {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
@@ -534,43 +563,39 @@ export default function App() {
     await recheckIntegrations();
   };
 
-  const handleCreateBatch = async (payload: BatchCreateInput) => {
-    const res = await fetch('/api/engine/batches', {
+  const handleStartScraping = async (payload: {
+    city: string;
+    categories: string[];
+    platform: GeoPlatform;
+    limit: number | null;
+    customQuery?: string;
+    options: {
+      enrichMissingContacts: boolean;
+      runWebsiteAudit: boolean;
+      runAiAnalysis: boolean;
+      updateLeadScores: boolean;
+    };
+  }) => {
+    const res = await fetch('/api/search/jobs', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     });
     const data = await res.json();
     if (!res.ok) {
-      throw new Error(data.error || 'Failed to launch Multi-Source Search Engine batch.');
+      throw new Error(data.error || 'Failed to start GeoLeadScraper job.');
     }
-    const ebRes = await fetch('/api/engine/batches');
-    if (ebRes.ok) {
-      const ebData = await ebRes.json();
-      setEngineBatches(ebData.batches ?? []);
-      setEngineJobs(ebData.jobs ?? []);
+    setActiveBatchId(data.batchId);
+    const createdJobs = (data.jobs ?? []) as SearchJobRecord[];
+    setSearchJobs((prev) => [...createdJobs, ...prev.filter((j) => !createdJobs.some((c) => c.id === j.id))]);
+  };
+
+  const handleStopWaiting = async (jobId: number) => {
+    const res = await fetch(`/api/search/jobs/${jobId}/stop`, { method: 'POST' });
+    if (res.ok) {
+      const data = await res.json();
+      setSearchJobs((prev) => prev.map((j) => (j.id === jobId ? data.job : j)));
     }
-    return data as { batchId: string; totalJobs: number };
-  };
-
-  const handlePauseBatch = async (batchId: string) => {
-    await fetch(`/api/engine/batches/${batchId}/pause`, { method: 'POST' });
-    await loadAll();
-  };
-
-  const handleResumeBatch = async (batchId: string) => {
-    await fetch(`/api/engine/batches/${batchId}/resume`, { method: 'POST' });
-    await loadAll();
-  };
-
-  const handleCancelBatch = async (batchId: string) => {
-    await fetch(`/api/engine/batches/${batchId}/cancel`, { method: 'POST' });
-    await loadAll();
-  };
-
-  const handleRetryBatch = async (batchId: string) => {
-    await fetch(`/api/engine/batches/${batchId}/retry`, { method: 'POST' });
-    await loadAll();
   };
 
   const handleSavePreset = async (kind: 'region' | 'category', label: string) => {
@@ -591,7 +616,113 @@ export default function App() {
     }
   };
 
-  const handleTestApi = async (provider: 'gemini' | 'groq') => {
+  const handleStartHeadlessScraping = async (payload: {
+    engine: Exclude<SearchEngine, 'geoleadscraper'>;
+    city: string;
+    categories: string[];
+    limit: number | null;
+    queuePipeline: boolean;
+  }) => {
+    const res = await fetch('/api/search/headless', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      throw new Error(data.error || 'Headless collection failed.');
+    }
+    setFeedback({
+      type: 'success',
+      message: `Сбор (${payload.engine}) завершён: импортировано ${data.totalImported ?? 0} компаний, в очередь поставлено ${data.queuedTasks ?? 0} задач.`,
+    });
+    await loadAll();
+  };
+
+  const handleToggleWorker = async (enabled: boolean) => {
+    const res = await fetch('/api/automation/worker/toggle', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled }),
+    });
+    if (res.ok) {
+      setAutomationStatus((await res.json()) as AutomationStatusPayload);
+    }
+  };
+
+  const handleRetryFailed = async () => {
+    const res = await fetch('/api/automation/tasks/retry-failed', { method: 'POST' });
+    const data = await res.json();
+    if (res.ok) {
+      setFeedback({ type: 'success', message: `Повторно поставлено в очередь: ${data.retried}` });
+      await loadAutomation();
+    }
+  };
+
+  const handleEnqueueBatch = async (
+    taskType: 'audit_website' | 'enrich_contacts' | 'recalculate_score' | 'ai_analyze',
+  ) => {
+    const res = await fetch('/api/automation/enqueue-batch', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ taskType, limit: 30 }),
+    });
+    const data = await res.json();
+    if (res.ok) {
+      setFeedback({ type: 'success', message: `Добавлено задач в очередь (${taskType}): ${data.queued}` });
+      await loadAutomation();
+    }
+  };
+
+  const handleCreateSchedule = async (payload: {
+    name: string;
+    engine: SearchEngine;
+    city: string;
+    categories: string[];
+    platform: GeoPlatform;
+    limit_count: number;
+    interval_minutes: number;
+  }) => {
+    const res = await fetch('/api/automation/schedules', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      setFeedback({ type: 'error', message: data.error || 'Failed to create schedule.' });
+      return;
+    }
+    setFeedback({ type: 'success', message: 'Расписание автосбора сохранено.' });
+    await loadAutomation();
+  };
+
+  const handleToggleSchedule = async (id: number, enabled: boolean) => {
+    await fetch(`/api/automation/schedules/${id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled }),
+    });
+    await loadAutomation();
+  };
+
+  const handleRunScheduleNow = async (id: number) => {
+    const res = await fetch(`/api/automation/schedules/${id}/run-now`, { method: 'POST' });
+    const data = await res.json();
+    if (!res.ok) {
+      setFeedback({ type: 'error', message: data.error || 'Failed to execute schedule.' });
+      return;
+    }
+    setFeedback({ type: 'success', message: 'Запланированный сбор запущен.' });
+    await loadAll();
+  };
+
+  const handleDeleteSchedule = async (id: number) => {
+    await fetch(`/api/automation/schedules/${id}`, { method: 'DELETE' });
+    await loadAutomation();
+  };
+
+  const handleTestApi = async (provider: AiProvider) => {
     const res = await fetch('/api/ai/test', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -616,6 +747,9 @@ export default function App() {
   };
 
   const inspectedBusiness = businesses.find((b) => b.id === inspectedBusinessId) ?? null;
+  const activeBatchJobs = activeBatchId
+    ? searchJobs.filter((j) => j.batch_id === activeBatchId)
+    : searchJobs.slice(0, 3);
 
   return (
     <div className="min-h-screen bg-[#111214] text-[#F4F4F5] flex">
@@ -626,7 +760,7 @@ export default function App() {
         totalCompanies={dashboard.kpis.totalCompanies}
         auditedCount={dashboard.kpis.auditedCount}
         crmCount={dashboard.kpis.crmCount}
-        searchJobsCount={searchJobs.length + engineJobs.length}
+        searchJobsCount={searchJobs.length}
         mobileOpen={mobileMenuOpen}
         onCloseMobile={() => setMobileMenuOpen(false)}
       />
@@ -768,6 +902,8 @@ export default function App() {
                     onCategoryChange={setCategoryFilter}
                     statusFilter={statusFilter}
                     onStatusChange={setStatusFilter}
+                    priorityFilter={priorityFilter}
+                    onPriorityChange={setPriorityFilter}
                     sortBy={sortBy}
                     sortDir={sortDir}
                     onSortChange={handleSortChange}
@@ -790,21 +926,16 @@ export default function App() {
               {activeSection === 'search-companies' && (
                 <SearchCompaniesView
                   presets={searchPresets}
-                  engineSources={engineSources}
-                  engineDiagnostics={engineDiagnostics}
-                  batches={engineBatches}
-                  engineJobs={engineJobs}
+                  integrationStatus={integrationStatus}
+                  activeJobs={activeBatchJobs}
                   prefill={searchPrefill}
                   onClearPrefill={() => setSearchPrefill(null)}
-                  onCreateBatch={handleCreateBatch}
-                  onPauseBatch={handlePauseBatch}
-                  onResumeBatch={handleResumeBatch}
-                  onCancelBatch={handleCancelBatch}
-                  onRetryBatch={handleRetryBatch}
-                  onRefreshSources={(forceRefresh) => recheckIntegrations(Boolean(forceRefresh))}
+                  onStartScraping={handleStartScraping}
+                  onStartHeadlessScraping={handleStartHeadlessScraping}
+                  onStopWaiting={handleStopWaiting}
                   onSavePreset={handleSavePreset}
                   onDeletePreset={handleDeletePreset}
-                  onChatArchiveImported={loadAll}
+                  onOpenIntegrationStatus={() => setActiveSection('integration-status')}
                   onOpenLeads={() => setActiveSection('leads')}
                 />
               )}
@@ -823,10 +954,8 @@ export default function App() {
               {activeSection === 'integration-status' && (
                 <IntegrationStatusView
                   status={integrationStatus}
-                  engineSources={engineSources}
-                  engineDiagnostics={engineDiagnostics}
                   checking={checkingIntegrations}
-                  onRecheck={() => recheckIntegrations(true)}
+                  onRecheck={recheckIntegrations}
                   onOpenSettings={() => setActiveSection('settings')}
                 />
               )}
@@ -842,6 +971,8 @@ export default function App() {
                   onCategoryChange={setCategoryFilter}
                   statusFilter={statusFilter}
                   onStatusChange={setStatusFilter}
+                  priorityFilter={priorityFilter}
+                  onPriorityChange={setPriorityFilter}
                   sortBy={sortBy}
                   sortDir={sortDir}
                   onSortChange={handleSortChange}
@@ -881,14 +1012,54 @@ export default function App() {
                 <AiAnalysisView
                   analyses={analyses}
                   businesses={businesses}
-                  provider={settings?.aiProvider ?? 'gemini'}
+                  provider={settings?.aiProvider ?? 'auto'}
                   providersStatus={
-                    settings?.providers ?? { geminiConfigured: false, groqConfigured: false }
+                    settings?.providers ?? {
+                      geminiConfigured: false,
+                      groqConfigured: false,
+                      openrouterConfigured: false,
+                      ollamaConfigured: false,
+                    }
                   }
                   onRunAnalysis={handleRunAiAnalysis}
                   onNavigateToImport={() => setActiveSection('import')}
                   onNavigateToSettings={() => setActiveSection('settings')}
                   busyId={busyActionId}
+                />
+              )}
+
+              {activeSection === 'ai-recommendations' && (
+                <AiRecommendationsView
+                  onInspect={(b) => setInspectedBusinessId(b.id)}
+                  onAudit={handleAuditWebsite}
+                  onAnalyze={(id) => handleRunAiAnalysis(id)}
+                  onEnrich={handleEnrichBusiness}
+                  onAddToCrm={handleAddToCrm}
+                  onNavigateToSearch={() => setActiveSection('search-companies')}
+                  busyActionId={busyActionId}
+                  refreshSignal={refreshSignal}
+                />
+              )}
+
+              {activeSection === 'competitor-analysis' && (
+                <CompetitorAnalysisView
+                  businesses={businesses}
+                  onInspect={(b) => setInspectedBusinessId(b.id)}
+                  onNavigateToImport={() => setActiveSection('import')}
+                />
+              )}
+
+              {activeSection === 'automation' && (
+                <AutomationView
+                  status={automationStatus}
+                  onRefresh={loadAutomation}
+                  onToggleWorker={handleToggleWorker}
+                  onRetryFailed={handleRetryFailed}
+                  onEnqueueBatch={handleEnqueueBatch}
+                  onCreateSchedule={handleCreateSchedule}
+                  onToggleSchedule={handleToggleSchedule}
+                  onRunScheduleNow={handleRunScheduleNow}
+                  onDeleteSchedule={handleDeleteSchedule}
                 />
               )}
 
@@ -923,9 +1094,9 @@ export default function App() {
               {activeSection === 'settings' && (
                 <SettingsView
                   settings={settings}
-                  engineDiagnostics={engineDiagnostics}
                   onSaveSettings={handleSaveSettings}
                   onTestApi={handleTestApi}
+                  onRecalculateAll={handleRecalculateAll}
                 />
               )}
             </>
@@ -949,6 +1120,8 @@ export default function App() {
         }}
         onAudit={handleAuditWebsite}
         onAnalyze={(id) => handleRunAiAnalysis(id)}
+        onEnrich={handleEnrichBusiness}
+        onRecalculateScore={handleRecalculateScore}
         onAddToCrm={handleAddToCrm}
         busyAction={busyActionId}
       />

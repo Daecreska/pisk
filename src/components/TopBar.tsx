@@ -24,7 +24,10 @@ export const TopBar: React.FC<TopBarProps> = ({
   const [mobileSearchOpen, setMobileSearchOpen] = useState(false);
 
   const aiReady = Boolean(
-    settings?.providers.geminiConfigured || settings?.providers.groqConfigured,
+    settings?.providers.geminiConfigured ||
+      settings?.providers.groqConfigured ||
+      settings?.providers.openrouterConfigured ||
+      settings?.providers.ollamaConfigured,
   );
 
   return (

@@ -13,6 +13,8 @@ import { runRealWebsiteAudit, validatePublicHttpUrl } from './auditor.ts';
 import { importGeoLeadScraperRecords } from './importer.ts';
 import { detectChromiumBinary, identifyBrowserName } from './leadEngine/runtimeDiagnostics.ts';
 import { getSetting } from './queries.ts';
+import { recalculateBusinessScore } from './scoring.ts';
+import { getSecret } from './secrets.ts';
 
 export type GeoPlatform = 'google_maps' | 'yandex_maps' | 'gis';
 
@@ -129,9 +131,11 @@ export function resolveMcpServerPath(db: DatabaseSync): string {
   const candidates = [
     saved,
     process.env.GEOLEADSCRAPER_MCP_PATH?.trim() || '',
-    resDir ? path.join(resDir, 'geoleadscraper-mcp.mjs') : '',
+    appRoot ? path.join(appRoot, 'dist-server', 'geoleadscraper-mcp.mjs') : '',
     appRoot ? path.join(appRoot, 'server', 'geoleadscraper-mcp.mjs') : '',
     path.resolve(process.cwd(), 'server', 'geoleadscraper-mcp.mjs'),
+    path.resolve(process.cwd(), 'dist-server', 'geoleadscraper-mcp.mjs'),
+    resDir ? path.join(resDir, 'geoleadscraper-mcp.mjs') : '',
     path.resolve(process.cwd(), '../geoleadscraper/apps/api/mcp-server.mjs'),
     path.resolve(process.cwd(), 'geoleadscraper/apps/api/mcp-server.mjs'),
   ].filter(Boolean);
@@ -141,7 +145,7 @@ export function resolveMcpServerPath(db: DatabaseSync): string {
       return p;
     }
   }
-  return path.resolve(process.cwd(), 'server', 'geoleadscraper-mcp.mjs');
+  return path.resolve(appRoot || process.cwd(), 'server', 'geoleadscraper-mcp.mjs');
 }
 
 async function fetchJsonWithTimeout<T>(
@@ -185,6 +189,7 @@ async function withMcpClient<T>(
       PATH: process.env.PATH || '',
       NODE_ENV: process.env.NODE_ENV || 'development',
       BACKEND_URL: backendUrl,
+      ...(process.versions.electron ? { ELECTRON_RUN_AS_NODE: '1' } : {}),
     },
     stderr: 'pipe',
   });
@@ -860,15 +865,31 @@ async function runSingleScrapeJob(db: DatabaseSync, jobId: number): Promise<void
         summaryParts.push(`Website audits: ${audited}`);
       }
 
-      if (options.runAiAnalysis || options.updateLeadScores) {
-        const savedProvider = getSetting(db, 'ai_provider', 'gemini') as AiProvider;
-        const avail = getProviderAvailability();
+      if (options.updateLeadScores) {
+        for (const bizId of commit.importedBusinessIds) {
+          recalculateBusinessScore(db, bizId);
+        }
+        summaryParts.push(`Scores recalculated: ${commit.importedBusinessIds.length}`);
+      }
+
+      if (options.runAiAnalysis) {
+        const savedProvider = getSetting(db, 'ai_provider', 'auto') as AiProvider;
+        const avail = getProviderAvailability(db);
+        const hasOllama = Boolean(getSecret(db, 'OLLAMA_BASE_URL'));
         const activeConfigured =
-          savedProvider === 'gemini' ? avail.geminiConfigured : avail.groqConfigured;
+          savedProvider === 'auto'
+            ? avail.geminiConfigured || avail.groqConfigured || avail.openrouterConfigured || hasOllama
+            : savedProvider === 'gemini'
+              ? avail.geminiConfigured
+              : savedProvider === 'groq'
+                ? avail.groqConfigured
+                : savedProvider === 'openrouter'
+                  ? avail.openrouterConfigured
+                  : hasOllama;
 
         if (!activeConfigured) {
           warnings.push(
-            `AI Analysis (${savedProvider}) пропущен: API ключ не настроен в Secrets.`,
+            `AI Analysis (${savedProvider}) пропущен: API ключ не настроен в Settings.`,
           );
         } else {
           const maxAiBatch = Math.min(commit.importedBusinessIds.length, 15);

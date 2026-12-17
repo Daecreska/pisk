@@ -1,5 +1,6 @@
 import * as XLSX from 'xlsx';
 import type { DatabaseSync } from 'node:sqlite';
+import { recalculateBusinessScore } from './scoring.ts';
 
 export type CanonicalField =
   | 'name'
@@ -561,6 +562,11 @@ export function commitImportToSqlite(
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
 
+  const insertContactStmt = db.prepare(`
+    INSERT OR IGNORE INTO contacts (business_id, type, value, label, source, verified, created_at)
+    VALUES (?, ?, ?, ?, ?, 0, ?)
+  `);
+
   let imported = 0;
   let skipped = 0;
   const importedBusinessIds: number[] = [];
@@ -596,13 +602,28 @@ export function commitImportToSqlite(
         now,
         now,
       );
+      const bizId = Number(info.lastInsertRowid);
       imported++;
-      importedBusinessIds.push(Number(info.lastInsertRowid));
+      importedBusinessIds.push(bizId);
+
+      if (n.phone) {
+        insertContactStmt.run(bizId, 'phone', n.phone, 'Primary phone', n.source, now);
+      }
+      if (n.email) {
+        insertContactStmt.run(bizId, 'email', n.email, 'Primary email', n.source, now);
+      }
+      if (n.socials) {
+        insertContactStmt.run(bizId, 'social', n.socials, 'Social link', n.source, now);
+      }
     }
     db.exec('COMMIT');
   } catch (err) {
     db.exec('ROLLBACK');
     throw err;
+  }
+
+  for (const bizId of importedBusinessIds) {
+    recalculateBusinessScore(db, bizId);
   }
 
   return {

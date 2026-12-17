@@ -9,6 +9,7 @@ coverage/
 .env*
 !.env.example
 data/
+data/.master.key
 *.db
 *.sqlite
 *.sqlite3

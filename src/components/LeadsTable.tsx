@@ -29,6 +29,8 @@ interface LeadsTableProps {
   onCategoryChange: (c: string) => void;
   statusFilter: string;
   onStatusChange: (s: string) => void;
+  priorityFilter?: string;
+  onPriorityChange?: (p: string) => void;
   sortBy: string;
   sortDir: 'asc' | 'desc';
   onSortChange: (col: string) => void;
@@ -62,6 +64,8 @@ export const LeadsTable: React.FC<LeadsTableProps> = ({
   onCategoryChange,
   statusFilter,
   onStatusChange,
+  priorityFilter = 'All',
+  onPriorityChange,
   sortBy,
   sortDir,
   onSortChange,
@@ -133,7 +137,10 @@ export const LeadsTable: React.FC<LeadsTableProps> = ({
   );
 
   const hasActiveFilters =
-    searchQuery.trim().length > 0 || categoryFilter !== 'All' || statusFilter !== 'All';
+    searchQuery.trim().length > 0 ||
+    categoryFilter !== 'All' ||
+    statusFilter !== 'All' ||
+    priorityFilter !== 'All';
 
   return (
     <section
@@ -227,16 +234,50 @@ export const LeadsTable: React.FC<LeadsTableProps> = ({
             <ChevronDown className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-[#8E929B]" />
           </div>
 
+          {onPriorityChange && (
+            <div className="relative">
+              <label htmlFor="leads-priority-filter" className="sr-only">
+                Filter by priority tier
+              </label>
+              <select
+                id="leads-priority-filter"
+                value={priorityFilter}
+                onChange={(e) => onPriorityChange(e.target.value)}
+                className="appearance-none h-8 rounded-lg bg-[#1C1D22] border border-[#282A31] pl-3 pr-7 text-xs font-medium text-[#E4E4E7] cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-[#FF7A45]"
+              >
+                <option value="All" className="bg-[#1A1B1F]">All Tiers</option>
+                <option value="A" className="bg-[#1A1B1F]">Priority A</option>
+                <option value="B" className="bg-[#1A1B1F]">Priority B</option>
+                <option value="C" className="bg-[#1A1B1F]">Priority C</option>
+              </select>
+              <ChevronDown className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-[#8E929B]" />
+            </div>
+          )}
+
           {businesses.length > 0 && (
-            <button
-              type="button"
-              onClick={handleExportCsv}
-              aria-label="Export visible leads to CSV"
-              className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg bg-[#1C1D22] border border-[#282A31] hover:border-[#363842] text-xs font-medium text-[#E4E4E7]"
-            >
-              <Download className="w-3.5 h-3.5 text-[#A1A5B0]" />
-              <span>Export</span>
-            </button>
+            <div className="inline-flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={handleExportCsv}
+                aria-label="Export visible leads to CSV"
+                className="inline-flex items-center gap-1 h-8 px-2.5 rounded-lg bg-[#1C1D22] border border-[#282A31] hover:border-[#363842] text-xs font-medium text-[#E4E4E7]"
+              >
+                <Download className="w-3.5 h-3.5 text-[#A1A5B0]" />
+                <span>CSV</span>
+              </button>
+              <a
+                href={`/api/export/xlsx?search=${encodeURIComponent(searchQuery)}&category=${encodeURIComponent(categoryFilter)}&websiteStatus=${encodeURIComponent(statusFilter)}&priorityTier=${encodeURIComponent(priorityFilter)}`}
+                className="inline-flex items-center h-8 px-2.5 rounded-lg bg-[#1C1D22] border border-[#282A31] hover:border-[#363842] text-xs font-medium text-[#E4E4E7]"
+              >
+                XLSX
+              </a>
+              <a
+                href={`/api/export/pdf?search=${encodeURIComponent(searchQuery)}&category=${encodeURIComponent(categoryFilter)}&websiteStatus=${encodeURIComponent(statusFilter)}&priorityTier=${encodeURIComponent(priorityFilter)}`}
+                className="inline-flex items-center h-8 px-2.5 rounded-lg bg-[#1C1D22] border border-[#282A31] hover:border-[#363842] text-xs font-medium text-[#E4E4E7]"
+              >
+                PDF
+              </a>
+            </div>
           )}
         </div>
       </div>
@@ -258,6 +299,7 @@ export const LeadsTable: React.FC<LeadsTableProps> = ({
                   onSearchChange('');
                   onCategoryChange('All');
                   onStatusChange('All');
+                  onPriorityChange?.('All');
                 }}
                 className="px-3.5 py-2 rounded-lg bg-[#26282E] hover:bg-[#31343C] text-xs font-medium text-[#F4F4F5]"
               >
@@ -313,6 +355,7 @@ export const LeadsTable: React.FC<LeadsTableProps> = ({
                 <th className="py-2.5 pr-4">Website Status</th>
                 <th className="py-2.5 pr-4">{renderSortHeader('audit_score', 'Audit')}</th>
                 <th className="py-2.5 pr-4">{renderSortHeader('lead_score', 'Lead Score')}</th>
+                <th className="py-2.5 pr-4">{renderSortHeader('priority_tier', 'Tier')}</th>
                 <th className="py-2.5 text-right">Actions</th>
               </tr>
             </thead>
@@ -366,6 +409,23 @@ export const LeadsTable: React.FC<LeadsTableProps> = ({
                     </td>
                     <td className="py-3 pr-4 tabular-nums text-[#E4E4E7] whitespace-nowrap">
                       {row.lead_score !== null ? `${row.lead_score}/100` : '—'}
+                    </td>
+                    <td className="py-3 pr-4 tabular-nums whitespace-nowrap font-semibold">
+                      {row.priority_tier ? (
+                        <span
+                          className={
+                            row.priority_tier === 'A'
+                              ? 'text-[#22C55E]'
+                              : row.priority_tier === 'B'
+                                ? 'text-[#FF7A45]'
+                                : 'text-[#A1A5B0]'
+                          }
+                        >
+                          {row.priority_tier}
+                        </span>
+                      ) : (
+                        <span className="text-[#737782]">—</span>
+                      )}
                     </td>
                     <td className="py-3 text-right whitespace-nowrap">
                       <div className="inline-flex items-center gap-1.5">

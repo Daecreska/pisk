@@ -36,7 +36,10 @@ async function bootApp() {
   process.env.BUILDLY_DB_PATH = path.join(dataDir, 'buildly.db');
   process.env.LEADHUNTER_USER_ENV = path.join(userDataDir, '.env');
 
-  const packagedMcp = path.join(resourcesDir, 'geoleadscraper-mcp.mjs');
+  const appMcp = path.join(appRoot, 'dist-server', 'geoleadscraper-mcp.mjs');
+  const packagedMcp = fs.existsSync(appMcp)
+    ? appMcp
+    : path.join(resourcesDir, 'geoleadscraper-mcp.mjs');
   if (!process.env.GEOLEADSCRAPER_MCP_PATH && fs.existsSync(packagedMcp)) {
     process.env.GEOLEADSCRAPER_MCP_PATH = packagedMcp;
   }

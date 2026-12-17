@@ -61,11 +61,11 @@ export function getDashboardData(db: DatabaseSync): DashboardResponse {
     .prepare(`
       SELECT
         COUNT(*) AS totalCompanies,
-        SUM(CASE WHEN activity_status = 'active' THEN 1 ELSE 0 END) AS activeBusinesses,
+        SUM(CASE WHEN activity_status IN ('active', 'likely_active') THEN 1 ELSE 0 END) AS activeBusinesses,
         SUM(CASE WHEN website_status = 'confirmed_absent' THEN 1 ELSE 0 END) AS withoutWebsite,
         SUM(CASE WHEN website_status IN ('weak', 'unreachable') THEN 1 ELSE 0 END) AS weakWebsites,
         AVG(CASE WHEN lead_score IS NOT NULL THEN lead_score END) AS avgLeadScore,
-        SUM(CASE WHEN lead_score IS NOT NULL THEN 1 ELSE 0 END) AS analyzedCount,
+        SUM(CASE WHEN EXISTS (SELECT 1 FROM ai_analyses aa WHERE aa.business_id = businesses.id) THEN 1 ELSE 0 END) AS analyzedCount,
         SUM(CASE WHEN audit_score IS NOT NULL THEN 1 ELSE 0 END) AS auditedCount
       FROM businesses
     `)
@@ -199,6 +199,7 @@ export function queryBusinesses(
     search?: string;
     category?: string;
     websiteStatus?: string;
+    priorityTier?: string;
     sortBy?: string;
     sortDir?: 'asc' | 'desc';
   },
@@ -219,6 +220,10 @@ export function queryBusinesses(
     conditions.push('b.website_status = ?');
     params.push(filters.websiteStatus);
   }
+  if (filters.priorityTier && filters.priorityTier !== 'All') {
+    conditions.push('b.priority_tier = ?');
+    params.push(filters.priorityTier);
+  }
 
   const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
   const allowedSortColumns: Record<string, string> = {
@@ -228,6 +233,7 @@ export function queryBusinesses(
     audit_score: 'b.audit_score',
     lead_score: 'b.lead_score',
     rating: 'b.rating',
+    priority_tier: 'b.priority_tier',
     created_at: 'b.id',
   };
   const sortCol = allowedSortColumns[filters.sortBy ?? 'created_at'] ?? 'b.id';
@@ -241,7 +247,9 @@ export function queryBusinesses(
         c.stage AS crm_stage,
         (SELECT COUNT(*) FROM website_audits wa WHERE wa.business_id = b.id) AS audits_count,
         (SELECT COUNT(*) FROM ai_analyses aa WHERE aa.business_id = b.id) AS analyses_count,
-        (SELECT COUNT(*) FROM business_sources bs WHERE bs.business_id = b.id) AS sources_count,
+        (SELECT has_online_booking FROM website_audits wa WHERE wa.business_id = b.id ORDER BY wa.id DESC LIMIT 1) AS has_online_booking,
+        (SELECT has_contact_form FROM website_audits wa WHERE wa.business_id = b.id ORDER BY wa.id DESC LIMIT 1) AS has_contact_form,
+        COALESCE((SELECT COUNT(DISTINCT bs.source) FROM business_sources bs WHERE bs.business_id = b.id), 1) AS sources_count,
         (SELECT GROUP_CONCAT(DISTINCT bs.source) FROM business_sources bs WHERE bs.business_id = b.id) AS sources_list
       FROM businesses b
       LEFT JOIN crm_records c ON c.business_id = b.id
@@ -249,18 +257,6 @@ export function queryBusinesses(
       ORDER BY ${sortCol} ${sortDir}, b.id DESC
     `)
     .all(...params) as Array<Record<string, unknown>>;
-}
-
-export function getBusinessSources(db: DatabaseSync, businessId: number) {
-  return db
-    .prepare(`
-      SELECT id, business_id, source, source_record_id, source_url, seller_type, listing_type,
-             verification_status, discovered_at, last_seen_at
-      FROM business_sources
-      WHERE business_id = ?
-      ORDER BY last_seen_at DESC, id DESC
-    `)
-    .all(businessId);
 }
 
 export function queryMarketIntelligence(db: DatabaseSync) {
@@ -295,4 +291,109 @@ export function queryMarketIntelligence(db: DatabaseSync) {
     .all();
 
   return { byCategory, byCity };
+}
+
+export function queryRecommendations(
+  db: DatabaseSync,
+  filter: string = 'all_prospective',
+): Array<Record<string, unknown>> {
+  const rows = db
+    .prepare(`
+      SELECT
+        b.*,
+        c.id AS crm_id,
+        c.stage AS crm_stage,
+        wa.has_online_booking,
+        wa.has_contact_form,
+        wa.has_viewport_meta,
+        wa.has_meta_description,
+        wa.is_https,
+        wa.issues_json,
+        aa.recommended_service,
+        aa.recommended_offer,
+        aa.summary AS ai_summary
+      FROM businesses b
+      LEFT JOIN crm_records c ON c.business_id = b.id
+      LEFT JOIN website_audits wa ON wa.id = (
+        SELECT id FROM website_audits w2 WHERE w2.business_id = b.id ORDER BY w2.id DESC LIMIT 1
+      )
+      LEFT JOIN ai_analyses aa ON aa.id = (
+        SELECT id FROM ai_analyses a2 WHERE a2.business_id = b.id ORDER BY a2.id DESC LIMIT 1
+      )
+      WHERE b.activity_status != 'closed_confirmed'
+      ORDER BY COALESCE(b.lead_score, 0) DESC, b.id DESC
+    `)
+    .all() as Array<Record<string, unknown>>;
+
+  return rows.filter((r) => {
+    const score = Number(r.lead_score ?? 0);
+    const ws = String(r.website_status ?? '');
+    switch (filter) {
+      case 'no_website':
+        return ws === 'confirmed_absent';
+      case 'weak_website':
+        return ws === 'weak' || ws === 'unreachable';
+      case 'no_booking':
+        return r.website && r.has_online_booking === 0;
+      case 'needs_seo':
+        return r.website && (r.has_meta_description === 0 || r.has_viewport_meta === 0 || r.is_https === 0);
+      case 'priority_a':
+        return r.priority_tier === 'A';
+      case 'all_prospective':
+      default:
+        return score >= 50 || ws === 'confirmed_absent' || ws === 'weak' || ws === 'unreachable';
+    }
+  });
+}
+
+export function queryCompetitorComparison(db: DatabaseSync, businessId: number) {
+  const target = db
+    .prepare(`
+      SELECT b.*,
+        wa.is_https, wa.has_viewport_meta, wa.has_online_booking, wa.has_contact_form, wa.lighthouse_performance
+      FROM businesses b
+      LEFT JOIN website_audits wa ON wa.id = (
+        SELECT id FROM website_audits w2 WHERE w2.business_id = b.id ORDER BY w2.id DESC LIMIT 1
+      )
+      WHERE b.id = ?
+    `)
+    .get(businessId) as Record<string, unknown> | undefined;
+
+  if (!target) {
+    return null;
+  }
+
+  const peers = db
+    .prepare(`
+      SELECT b.*,
+        wa.is_https, wa.has_viewport_meta, wa.has_online_booking, wa.has_contact_form, wa.lighthouse_performance
+      FROM businesses b
+      LEFT JOIN website_audits wa ON wa.id = (
+        SELECT id FROM website_audits w2 WHERE w2.business_id = b.id ORDER BY w2.id DESC LIMIT 1
+      )
+      WHERE b.category = ? AND b.city = ? AND b.id != ?
+      ORDER BY COALESCE(b.rating, 0) DESC, COALESCE(b.reviews_count, 0) DESC
+      LIMIT 25
+    `)
+    .all(String(target.category), String(target.city), businessId) as Array<Record<string, unknown>>;
+
+  const ratings = peers.map((p) => p.rating).filter((v): v is number => typeof v === 'number');
+  const reviews = peers.map((p) => p.reviews_count).filter((v): v is number => typeof v === 'number');
+  const auditScores = peers.map((p) => p.audit_score).filter((v): v is number => typeof v === 'number');
+
+  const avg = (arr: number[]) =>
+    arr.length > 0 ? Number((arr.reduce((a, b) => a + b, 0) / arr.length).toFixed(2)) : null;
+
+  return {
+    target,
+    competitors: peers,
+    benchmarks: {
+      peerCount: peers.length,
+      avgRating: avg(ratings),
+      avgReviews: avg(reviews),
+      avgAuditScore: avg(auditScores),
+      withWebsiteCount: peers.filter((p) => Boolean(p.website)).length,
+      withBookingCount: peers.filter((p) => p.has_online_booking === 1).length,
+    },
+  };
 }

@@ -1,24 +1,33 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import {
   AlertCircle,
   BarChart3,
+  Check,
   CheckCircle2,
+  Copy,
+  Database,
   Download,
   FileBarChart2,
   Globe,
+  History,
   Kanban,
+  KeyRound,
   RefreshCw,
   Save,
+  ShieldCheck,
   Sparkles,
   Trash2,
 } from 'lucide-react';
 import type {
   AiAnalysisRecord,
+  AiProvider,
   BusinessRecord,
+  ConcreteAiProvider,
+  CrmInteractionRecord,
   CrmRecord,
   CrmStage,
-  EngineRuntimeDiagnostics,
   ReportRecord,
+  SecretStatusItem,
   SettingsPayload,
   WebsiteAuditRecord,
 } from '../types/dashboard';
@@ -53,9 +62,9 @@ export const WebsiteAuditView: React.FC<WebsiteAuditViewProps> = ({
     <div className="space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h1 className="font-display text-2xl font-semibold text-[#F4F4F5]">Website Audit</h1>
+          <h1 className="font-display text-2xl font-semibold text-[#F4F4F5]">Website Audit 2.0</h1>
           <p className="text-xs text-[#8E929B] mt-1">
-            Реальная HTTP/HTML-проверка доступности, HTTPS, мобильного viewport, мета-тегов и скорости ответа.
+            HTTP/HTML-проверка с SSRF-защитой: HTTPS, viewport, формы, мессенджеры, онлайн-запись, SPA, robots.txt и PageSpeed.
           </p>
         </div>
 
@@ -115,7 +124,7 @@ export const WebsiteAuditView: React.FC<WebsiteAuditViewProps> = ({
                 <th className="py-3 px-4">Company</th>
                 <th className="py-3 px-4">URL Checked</th>
                 <th className="py-3 px-4">HTTP / Latency</th>
-                <th className="py-3 px-4">Checks</th>
+                <th className="py-3 px-4">Conversion &amp; Tech Signals</th>
                 <th className="py-3 px-4">Score</th>
                 <th className="py-3 px-4">Detected Issues</th>
                 <th className="py-3 px-4 text-right">Action</th>
@@ -142,7 +151,8 @@ export const WebsiteAuditView: React.FC<WebsiteAuditViewProps> = ({
                     </td>
                     <td className="py-3 px-4 text-[11px] text-[#A1A5B0]">
                       {audit.is_https ? 'HTTPS' : 'HTTP'} · {audit.has_viewport_meta ? 'Mobile OK' : 'No Viewport'} ·{' '}
-                      {audit.has_meta_description ? 'Meta OK' : 'No Meta'}
+                      {audit.has_contact_form ? 'Form' : 'No Form'} ·{' '}
+                      {audit.has_online_booking ? 'Booking' : 'No Booking'}
                     </td>
                     <td className="py-3 px-4 tabular-nums font-semibold">
                       <span className={audit.is_weak ? 'text-[#FF7A45]' : 'text-[#22C55E]'}>
@@ -178,9 +188,14 @@ export const WebsiteAuditView: React.FC<WebsiteAuditViewProps> = ({
 interface AiAnalysisViewProps {
   analyses: AiAnalysisRecord[];
   businesses: Array<Pick<BusinessRecord, 'id' | 'name' | 'category' | 'city' | 'website_status' | 'audit_score' | 'lead_score'>>;
-  provider: 'gemini' | 'groq';
-  providersStatus: { geminiConfigured: boolean; groqConfigured: boolean };
-  onRunAnalysis: (businessId: number, provider: 'gemini' | 'groq') => Promise<void>;
+  provider: AiProvider;
+  providersStatus: {
+    geminiConfigured: boolean;
+    groqConfigured: boolean;
+    openrouterConfigured: boolean;
+    ollamaConfigured: boolean;
+  };
+  onRunAnalysis: (businessId: number, provider: AiProvider, model?: string) => Promise<void>;
   onNavigateToImport: () => void;
   onNavigateToSettings: () => void;
   busyId: string | null;
@@ -197,7 +212,9 @@ export const AiAnalysisView: React.FC<AiAnalysisViewProps> = ({
   busyId,
 }) => {
   const [selectedBizId, setSelectedBizId] = useState<string>('');
-  const [selectedProvider, setSelectedProvider] = useState<'gemini' | 'groq'>(provider);
+  const [selectedProvider, setSelectedProvider] = useState<AiProvider>(provider);
+  const [models, setModels] = useState<Array<{ id: string; label: string }>>([]);
+  const [selectedModel, setSelectedModel] = useState<string>('');
 
   useEffect(() => {
     setSelectedProvider(provider);
@@ -209,10 +226,47 @@ export const AiAnalysisView: React.FC<AiAnalysisViewProps> = ({
     }
   }, [businesses, selectedBizId]);
 
+  useEffect(() => {
+    if (selectedProvider === 'auto') {
+      setModels([]);
+      setSelectedModel('');
+      return;
+    }
+    let cancelled = false;
+    void (async () => {
+      try {
+        const res = await fetch(`/api/ai/models?provider=${selectedProvider}`);
+        if (res.ok && !cancelled) {
+          const data = (await res.json()) as { models?: Array<{ id: string; label: string }> };
+          const list = data.models ?? [];
+          setModels(list);
+          setSelectedModel(list[0]?.id ?? '');
+        }
+      } catch {
+        // ignore
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedProvider]);
+
+  const anyConfigured =
+    providersStatus.geminiConfigured ||
+    providersStatus.groqConfigured ||
+    providersStatus.openrouterConfigured ||
+    providersStatus.ollamaConfigured;
+
   const activeConfigured =
-    selectedProvider === 'gemini'
-      ? providersStatus.geminiConfigured
-      : providersStatus.groqConfigured;
+    selectedProvider === 'auto'
+      ? anyConfigured
+      : selectedProvider === 'gemini'
+        ? providersStatus.geminiConfigured
+        : selectedProvider === 'groq'
+          ? providersStatus.groqConfigured
+          : selectedProvider === 'openrouter'
+            ? providersStatus.openrouterConfigured
+            : providersStatus.ollamaConfigured;
 
   return (
     <div className="space-y-5">
@@ -220,7 +274,7 @@ export const AiAnalysisView: React.FC<AiAnalysisViewProps> = ({
         <div>
           <h1 className="font-display text-2xl font-semibold text-[#F4F4F5]">AI Analysis</h1>
           <p className="text-xs text-[#8E929B] mt-1">
-            Настоящая оценка лидов через Gemini или Groq строго на основе проверенных фактов из SQLite.
+            Анализ лидов через Gemini, Groq, OpenRouter или Ollama с автопереключением и защитой от инъекций.
           </p>
         </div>
 
@@ -242,17 +296,38 @@ export const AiAnalysisView: React.FC<AiAnalysisViewProps> = ({
             <select
               aria-label="Select AI provider"
               value={selectedProvider}
-              onChange={(e) => setSelectedProvider(e.target.value as 'gemini' | 'groq')}
+              onChange={(e) => setSelectedProvider(e.target.value as AiProvider)}
               className="h-9 rounded-lg bg-[#1A1B1F] border border-[#2B2D35] px-3 text-xs text-[#F4F4F5]"
             >
+              <option value="auto">Auto Failover</option>
               <option value="gemini">Gemini</option>
               <option value="groq">Groq</option>
+              <option value="openrouter">OpenRouter</option>
+              <option value="ollama">Ollama (Local)</option>
             </select>
+
+            {selectedProvider !== 'auto' && models.length > 0 && (
+              <select
+                aria-label="Select AI model"
+                value={selectedModel}
+                onChange={(e) => setSelectedModel(e.target.value)}
+                className="h-9 rounded-lg bg-[#1A1B1F] border border-[#2B2D35] px-3 text-xs text-[#F4F4F5] max-w-[200px]"
+              >
+                {models.map((m) => (
+                  <option key={m.id} value={m.id}>
+                    {m.label}
+                  </option>
+                ))}
+              </select>
+            )}
 
             <button
               type="button"
               disabled={!selectedBizId || busyId === `analyze-${selectedBizId}`}
-              onClick={() => selectedBizId && onRunAnalysis(Number(selectedBizId), selectedProvider)}
+              onClick={() =>
+                selectedBizId &&
+                onRunAnalysis(Number(selectedBizId), selectedProvider, selectedModel || undefined)
+              }
               className="inline-flex items-center gap-1.5 h-9 px-4 rounded-lg bg-[#FF7A45] hover:bg-[#FF682C] text-[#141518] text-xs font-semibold disabled:opacity-50"
             >
               <Sparkles className="w-3.5 h-3.5" />
@@ -267,7 +342,7 @@ export const AiAnalysisView: React.FC<AiAnalysisViewProps> = ({
           <div className="flex items-center gap-2.5 text-xs text-[#F59E0B]">
             <AlertCircle className="w-4 h-4 shrink-0" />
             <span>
-              API не настроен. Добавьте ключ Gemini или Groq в настройках (Settings &gt; Secrets).
+              API не настроен для выбранного провайдера. Добавьте ключ в Settings &gt; AI &amp; API Keys.
             </span>
           </div>
           <button
@@ -312,6 +387,9 @@ export const AiAnalysisView: React.FC<AiAnalysisViewProps> = ({
           {analyses.map((a) => {
             const opportunities = JSON.parse(a.opportunities_json || '[]') as string[];
             const dataGaps = JSON.parse(a.data_gaps_json || '[]') as string[];
+            const problems = a.problems_json
+              ? (JSON.parse(a.problems_json) as Array<{ title: string; evidence: string }>)
+              : [];
             return (
               <article
                 key={a.id}
@@ -338,11 +416,30 @@ export const AiAnalysisView: React.FC<AiAnalysisViewProps> = ({
                     <span className="text-[#737782]">Website Assessment: </span>
                     <span className="text-[#E4E4E7]">{a.website_assessment}</span>
                   </div>
+                  {a.recommended_service && (
+                    <div>
+                      <span className="text-[#737782]">Recommended Service: </span>
+                      <span className="text-[#E4E4E7] font-medium">{a.recommended_service}</span>
+                    </div>
+                  )}
                   <div>
                     <span className="text-[#737782]">Recommended Offer: </span>
                     <span className="text-[#22C55E]">{a.recommended_offer}</span>
                   </div>
                 </div>
+
+                {problems.length > 0 && (
+                  <div>
+                    <div className="text-[11px] font-medium text-[#737782] mb-1">Evidence-Grounded Issues</div>
+                    <ul className="list-disc pl-4 space-y-0.5 text-xs text-[#A1A5B0]">
+                      {problems.map((p, i) => (
+                        <li key={i}>
+                          <span className="text-[#E4E4E7]">{p.title}:</span> {p.evidence}
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
 
                 {opportunities.length > 0 && (
                   <div>
@@ -372,18 +469,31 @@ export const AiAnalysisView: React.FC<AiAnalysisViewProps> = ({
   );
 };
 
-/* ---------------- CRM View ---------------- */
+/* ---------------- CRM v2 View ---------------- */
 interface CrmViewProps {
   records: CrmRecord[];
   availableBusinesses: Array<{ id: number; name: string; category: string; city: string }>;
   onAddToCrm: (businessId: number) => Promise<void>;
-  onUpdateCrm: (id: number, patch: Partial<Pick<CrmRecord, 'stage' | 'notes' | 'follow_up_date'>>) => Promise<void>;
+  onUpdateCrm: (
+    id: number,
+    patch: Partial<Pick<CrmRecord, 'stage' | 'notes' | 'offer_text' | 'follow_up_date'>>,
+  ) => Promise<void>;
   onDeleteCrm: (id: number) => Promise<void>;
   onGenerateOffer: (id: number) => Promise<void>;
   busyId: string | null;
 }
 
-const CRM_STAGES: CrmStage[] = ['New', 'Qualified', 'Offer Sent', 'In Discussion', 'Won', 'Lost'];
+const CRM_STAGES: CrmStage[] = [
+  'New',
+  'Analyzed',
+  'Ready to Contact',
+  'Contacted',
+  'Replied',
+  'Negotiation',
+  'Won',
+  'Lost',
+  'Archived',
+];
 
 export const CrmView: React.FC<CrmViewProps> = ({
   records,
@@ -395,8 +505,15 @@ export const CrmView: React.FC<CrmViewProps> = ({
   busyId,
 }) => {
   const [selectedBizId, setSelectedBizId] = useState('');
+  const [stageFilter, setStageFilter] = useState<string>('All');
   const [draftNotes, setDraftNotes] = useState<Record<number, string>>({});
+  const [draftOffers, setDraftOffers] = useState<Record<number, string>>({});
   const [draftDates, setDraftDates] = useState<Record<number, string>>({});
+  const [openHistoryId, setOpenHistoryId] = useState<number | null>(null);
+  const [interactionsMap, setInteractionsMap] = useState<Record<number, CrmInteractionRecord[]>>({});
+  const [newChannel, setNewChannel] = useState('telegram');
+  const [newSummary, setNewSummary] = useState('');
+  const [copiedId, setCopiedId] = useState<number | null>(null);
 
   useEffect(() => {
     if (!selectedBizId && availableBusinesses.length > 0) {
@@ -404,43 +521,96 @@ export const CrmView: React.FC<CrmViewProps> = ({
     }
   }, [availableBusinesses, selectedBizId]);
 
+  const toggleHistory = async (crmId: number) => {
+    if (openHistoryId === crmId) {
+      setOpenHistoryId(null);
+      return;
+    }
+    setOpenHistoryId(crmId);
+    const res = await fetch(`/api/crm/${crmId}/interactions`);
+    if (res.ok) {
+      const data = (await res.json()) as { interactions?: CrmInteractionRecord[] };
+      setInteractionsMap((prev) => ({ ...prev, [crmId]: data.interactions ?? [] }));
+    }
+  };
+
+  const handleLogInteraction = async (crmId: number) => {
+    if (!newSummary.trim()) return;
+    const res = await fetch(`/api/crm/${crmId}/interactions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        channel: newChannel,
+        direction: 'outbound',
+        summary: newSummary.trim(),
+      }),
+    });
+    if (res.ok) {
+      const data = (await res.json()) as { interaction: CrmInteractionRecord };
+      setInteractionsMap((prev) => ({
+        ...prev,
+        [crmId]: [data.interaction, ...(prev[crmId] ?? [])],
+      }));
+      setNewSummary('');
+    }
+  };
+
+  const visibleRecords =
+    stageFilter === 'All' ? records : records.filter((r) => r.stage === stageFilter);
+
   return (
     <div className="space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h1 className="font-display text-2xl font-semibold text-[#F4F4F5]">CRM Pipeline</h1>
+          <h1 className="font-display text-2xl font-semibold text-[#F4F4F5]">CRM Pipeline v2</h1>
           <p className="text-xs text-[#8E929B] mt-1">
-            Управление статусами переговоров, заметками и реальными офферами, сохранёнными в SQLite.
+            9-этапная воронка продаж, история касаний (Telegram/Email/Звонки) и многоформатные офферы в SQLite.
           </p>
         </div>
 
-        {availableBusinesses.length > 0 && (
-          <div className="flex items-center gap-2">
-            <select
-              aria-label="Select business to add to CRM"
-              value={selectedBizId}
-              onChange={(e) => setSelectedBizId(e.target.value)}
-              className="h-9 rounded-lg bg-[#1A1B1F] border border-[#2B2D35] px-3 text-xs text-[#F4F4F5]"
-            >
-              {availableBusinesses.map((b) => (
-                <option key={b.id} value={b.id}>
-                  {b.name} ({b.city})
-                </option>
-              ))}
-            </select>
-            <button
-              type="button"
-              disabled={!selectedBizId}
-              onClick={() => selectedBizId && onAddToCrm(Number(selectedBizId))}
-              className="h-9 px-4 rounded-lg bg-[#FF7A45] hover:bg-[#FF682C] text-[#141518] text-xs font-semibold"
-            >
-              + Add to CRM
-            </button>
-          </div>
-        )}
+        <div className="flex flex-wrap items-center gap-2">
+          <select
+            aria-label="Filter CRM stage"
+            value={stageFilter}
+            onChange={(e) => setStageFilter(e.target.value)}
+            className="h-9 rounded-lg bg-[#1A1B1F] border border-[#2B2D35] px-3 text-xs text-[#F4F4F5]"
+          >
+            <option value="All">All Stages ({records.length})</option>
+            {CRM_STAGES.map((st) => (
+              <option key={st} value={st}>
+                {st} ({records.filter((r) => r.stage === st).length})
+              </option>
+            ))}
+          </select>
+
+          {availableBusinesses.length > 0 && (
+            <div className="flex items-center gap-2">
+              <select
+                aria-label="Select business to add to CRM"
+                value={selectedBizId}
+                onChange={(e) => setSelectedBizId(e.target.value)}
+                className="h-9 rounded-lg bg-[#1A1B1F] border border-[#2B2D35] px-3 text-xs text-[#F4F4F5]"
+              >
+                {availableBusinesses.map((b) => (
+                  <option key={b.id} value={b.id}>
+                    {b.name} ({b.city})
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                disabled={!selectedBizId}
+                onClick={() => selectedBizId && onAddToCrm(Number(selectedBizId))}
+                className="h-9 px-4 rounded-lg bg-[#FF7A45] hover:bg-[#FF682C] text-[#141518] text-xs font-semibold"
+              >
+                + Add to CRM
+              </button>
+            </div>
+          )}
+        </div>
       </div>
 
-      {records.length === 0 ? (
+      {visibleRecords.length === 0 ? (
         <div className="rounded-xl bg-[#1A1B1F] border border-[#25272D] p-8 text-center">
           <Kanban className="w-6 h-6 text-[#8E929B] mx-auto mb-3" />
           <p className="text-sm font-medium text-[#E4E4E7] mb-1">CRM-список пуст</p>
@@ -450,9 +620,13 @@ export const CrmView: React.FC<CrmViewProps> = ({
         </div>
       ) : (
         <div className="space-y-3">
-          {records.map((rec) => {
+          {visibleRecords.map((rec) => {
             const noteVal = draftNotes[rec.id] ?? rec.notes;
+            const offerVal = draftOffers[rec.id] ?? rec.offer_text;
             const dateVal = draftDates[rec.id] ?? (rec.follow_up_date ?? '');
+            const isHistOpen = openHistoryId === rec.id;
+            const interactions = interactionsMap[rec.id] ?? [];
+
             return (
               <article
                 key={rec.id}
@@ -462,6 +636,9 @@ export const CrmView: React.FC<CrmViewProps> = ({
                   <div>
                     <h2 className="font-display text-base font-semibold text-[#F4F4F5]">
                       {rec.business_name}
+                      {rec.priority_tier && (
+                        <span className="ml-2 text-xs text-[#22C55E]">[Tier {rec.priority_tier}]</span>
+                      )}
                     </h2>
                     <div className="text-xs text-[#8E929B] mt-0.5">
                       {rec.category} · {rec.city} ·{' '}
@@ -469,6 +646,7 @@ export const CrmView: React.FC<CrmViewProps> = ({
                         {formatWebsiteStatusLabel(rec.website_status)}
                       </span>
                       {rec.lead_score !== null && ` · Lead Score: ${rec.lead_score}`}
+                      {rec.phone && ` · ${rec.phone}`}
                     </div>
                   </div>
 
@@ -493,7 +671,16 @@ export const CrmView: React.FC<CrmViewProps> = ({
                       className="inline-flex items-center gap-1 h-8 px-3 rounded-lg bg-[#26282E] hover:bg-[#31343C] text-xs font-medium text-[#FF7A45]"
                     >
                       <Sparkles className="w-3.5 h-3.5" />
-                      <span>{busyId === `offer-${rec.id}` ? 'Generating...' : 'Generate Offer'}</span>
+                      <span>{busyId === `offer-${rec.id}` ? 'Generating...' : '4-Format Offer'}</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => void toggleHistory(rec.id)}
+                      className="inline-flex items-center gap-1 h-8 px-3 rounded-lg bg-[#23252B] hover:bg-[#2E313A] text-xs font-medium text-[#E4E4E7]"
+                    >
+                      <History className="w-3.5 h-3.5" />
+                      <span>History ({rec.interactions_count ?? interactions.length})</span>
                     </button>
 
                     <button
@@ -507,12 +694,31 @@ export const CrmView: React.FC<CrmViewProps> = ({
                   </div>
                 </div>
 
-                {rec.offer_text && (
-                  <div className="rounded-lg bg-[#151619] border border-[#24262C] p-3 text-xs">
-                    <div className="text-[11px] text-[#FF7A45] font-medium mb-1">
-                      AI-Generated Offer
+                {offerVal && (
+                  <div className="rounded-lg bg-[#151619] border border-[#24262C] p-3 text-xs space-y-2">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[11px] text-[#FF7A45] font-medium">
+                        Outreach Offer Draft
+                      </span>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          await navigator.clipboard.writeText(offerVal).catch(() => {});
+                          setCopiedId(rec.id);
+                          setTimeout(() => setCopiedId(null), 1500);
+                        }}
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#23252B] text-[11px] text-[#E4E4E7]"
+                      >
+                        {copiedId === rec.id ? <Check className="w-3 h-3 text-[#22C55E]" /> : <Copy className="w-3 h-3" />}
+                        <span>{copiedId === rec.id ? 'Copied' : 'Copy'}</span>
+                      </button>
                     </div>
-                    <p className="text-[#E4E4E7] leading-relaxed">{rec.offer_text}</p>
+                    <textarea
+                      rows={4}
+                      value={offerVal}
+                      onChange={(e) => setDraftOffers((p) => ({ ...p, [rec.id]: e.target.value }))}
+                      className="w-full rounded bg-[#111214] border border-[#262830] p-2 text-xs text-[#E4E4E7]"
+                    />
                   </div>
                 )}
 
@@ -547,6 +753,7 @@ export const CrmView: React.FC<CrmViewProps> = ({
                     onClick={() =>
                       onUpdateCrm(rec.id, {
                         notes: noteVal,
+                        offer_text: offerVal,
                         follow_up_date: dateVal || null,
                       })
                     }
@@ -556,6 +763,55 @@ export const CrmView: React.FC<CrmViewProps> = ({
                     <span>Save</span>
                   </button>
                 </div>
+
+                {isHistOpen && (
+                  <div className="rounded-lg bg-[#141518] border border-[#25272D] p-3 space-y-2.5 text-xs">
+                    <div className="font-medium text-[#E4E4E7]">История касаний</div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <select
+                        value={newChannel}
+                        onChange={(e) => setNewChannel(e.target.value)}
+                        className="h-8 rounded bg-[#1A1B1F] border border-[#2B2D35] px-2 text-xs text-[#F4F4F5]"
+                      >
+                        <option value="telegram">Telegram</option>
+                        <option value="whatsapp">WhatsApp</option>
+                        <option value="email">Email</option>
+                        <option value="phone">Звонок</option>
+                      </select>
+                      <input
+                        type="text"
+                        value={newSummary}
+                        onChange={(e) => setNewSummary(e.target.value)}
+                        placeholder="Результат касания (например: Отправлено КП в Telegram)..."
+                        className="flex-1 min-w-[200px] h-8 rounded bg-[#1A1B1F] border border-[#2B2D35] px-2.5 text-xs text-[#F4F4F5]"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => void handleLogInteraction(rec.id)}
+                        className="h-8 px-3 rounded bg-[#26282E] hover:bg-[#31343C] text-xs font-medium text-[#F4F4F5]"
+                      >
+                        Log Touch
+                      </button>
+                    </div>
+                    {interactions.length === 0 ? (
+                      <div className="text-[#8E929B]">Касания ещё не зафиксированы.</div>
+                    ) : (
+                      <ul className="space-y-1.5 max-h-40 overflow-y-auto">
+                        {interactions.map((item) => (
+                          <li key={item.id} className="text-[11px] text-[#A1A5B0] flex justify-between gap-2">
+                            <span>
+                              <span className="font-mono text-[#FF7A45] uppercase mr-1.5">[{item.channel}]</span>
+                              {item.summary}
+                            </span>
+                            <span className="text-[#737782] shrink-0">
+                              {item.created_at.slice(0, 16).replace('T', ' ')}
+                            </span>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                )}
               </article>
             );
           })}
@@ -605,11 +861,32 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
 
   return (
     <div className="space-y-5">
-      <div>
-        <h1 className="font-display text-2xl font-semibold text-[#F4F4F5]">Reports</h1>
-        <p className="text-xs text-[#8E929B] mt-1">
-          Отчёты формируются исключительно на основе текущих данных в SQLite.
-        </p>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h1 className="font-display text-2xl font-semibold text-[#F4F4F5]">Reports &amp; Exports</h1>
+          <p className="text-xs text-[#8E929B] mt-1">
+            Снимки отчётов и профессиональный экспорт в XLSX и PDF (с кириллицей) из SQLite.
+          </p>
+        </div>
+
+        {totalCompanies > 0 && (
+          <div className="flex flex-wrap items-center gap-2">
+            <a
+              href="/api/export/xlsx"
+              className="inline-flex items-center gap-1.5 h-9 px-3.5 rounded-lg bg-[#1A1B1F] border border-[#272930] hover:border-[#363842] text-xs font-medium text-[#E4E4E7]"
+            >
+              <Download className="w-3.5 h-3.5 text-[#22C55E]" />
+              <span>Export Full XLSX</span>
+            </a>
+            <a
+              href="/api/export/pdf"
+              className="inline-flex items-center gap-1.5 h-9 px-3.5 rounded-lg bg-[#1A1B1F] border border-[#272930] hover:border-[#363842] text-xs font-medium text-[#E4E4E7]"
+            >
+              <Download className="w-3.5 h-3.5 text-[#FF7A45]" />
+              <span>Export Full PDF</span>
+            </a>
+          </div>
+        )}
       </div>
 
       {totalCompanies > 0 && (
@@ -626,7 +903,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
               type="text"
               value={title}
               onChange={(e) => setTitle(e.target.value)}
-              placeholder="e.g., Stockholm Dental Audit Snapshot"
+              placeholder="e.g., Gomel Barbershops Snapshot"
               className="w-full h-9 rounded-lg bg-[#141518] border border-[#2B2D35] px-3 text-xs text-[#F4F4F5]"
             />
           </div>
@@ -809,127 +1086,594 @@ export const MarketIntelligenceView: React.FC<MarketIntelligenceViewProps> = ({
   </div>
 );
 
-/* ---------------- Settings View ---------------- */
+/* ---------------- Settings v2 View (4 Tabs + Encrypted Secrets Vault) ---------------- */
+type SettingsTab = 'ai_keys' | 'scoring' | 'automation' | 'database';
+
+const SECRET_META: Array<{ keyName: string; label: string; placeholder: string }> = [
+  { keyName: 'GEMINI_API_KEY', label: 'Google Gemini API Key', placeholder: 'AIza...' },
+  { keyName: 'GROQ_API_KEY', label: 'Groq Cloud API Key', placeholder: 'gsk_...' },
+  { keyName: 'OPENROUTER_API_KEY', label: 'OpenRouter API Key', placeholder: 'sk-or-v1-...' },
+  { keyName: 'OLLAMA_BASE_URL', label: 'Ollama Base URL (Local)', placeholder: 'http://localhost:11434' },
+  { keyName: 'PAGESPEED_API_KEY', label: 'Google PageSpeed Insights Key', placeholder: 'Optional API key' },
+  { keyName: 'JINA_API_KEY', label: 'Jina Reader API Key (SPA)', placeholder: 'Optional jina_...' },
+  { keyName: 'SERPER_API_KEY', label: 'Serper.dev Search & Maps Key', placeholder: 'Serper API key' },
+  { keyName: 'FOURSQUARE_API_KEY', label: 'Foursquare Places API Key', placeholder: 'fsq3...' },
+  { keyName: 'HUNTER_API_KEY', label: 'Hunter.io Domain Search Key', placeholder: 'Hunter API key' },
+  { keyName: 'TELEGRAM_BOT_TOKEN', label: 'Telegram Bot Token', placeholder: '123456:ABC-DEF...' },
+  { keyName: 'TELEGRAM_CHAT_ID', label: 'Telegram Target Chat ID', placeholder: '-100... or user id' },
+  { keyName: 'OUTBOUND_WEBHOOK_URL', label: 'Outbound Webhook URL', placeholder: 'https://hooks.example.com/...' },
+];
+
 interface SettingsViewProps {
   settings: SettingsPayload | null;
-  engineDiagnostics?: EngineRuntimeDiagnostics | null;
-  onSaveSettings: (next: {
-    workspaceName: string;
-    aiProvider: 'gemini' | 'groq';
-    weakWebsiteThreshold: number;
-    geoleadscraperBackendUrl: string;
-    geoleadscraperMcpPath: string;
-  }) => Promise<void>;
-  onTestApi: (provider: 'gemini' | 'groq') => Promise<{ ok: boolean; message: string }>;
+  onSaveSettings: (next: Partial<SettingsPayload>) => Promise<void>;
+  onTestApi: (provider: AiProvider) => Promise<{ ok: boolean; message: string }>;
+  onRecalculateAll: () => Promise<void>;
 }
 
 export const SettingsView: React.FC<SettingsViewProps> = ({
   settings,
-  engineDiagnostics,
   onSaveSettings,
   onTestApi,
+  onRecalculateAll,
 }) => {
+  const [tab, setTab] = useState<SettingsTab>('ai_keys');
   const [workspaceName, setWorkspaceName] = useState(settings?.workspaceName ?? 'Lead Operations');
-  const [aiProvider, setAiProvider] = useState<'gemini' | 'groq'>(settings?.aiProvider ?? 'gemini');
+  const [aiProvider, setAiProvider] = useState<AiProvider>(settings?.aiProvider ?? 'auto');
+  const [aiModels, setAiModels] = useState<Record<ConcreteAiProvider, string>>(
+    settings?.aiModels ?? {
+      gemini: 'gemini-4-hydrogen',
+      groq: 'openai/gpt-oss-120b',
+      openrouter: 'openrouter/free',
+      ollama: 'llama3.2',
+    },
+  );
+  const [modelOptions, setModelOptions] = useState<Array<{ id: string; label: string }>>([]);
   const [threshold, setThreshold] = useState<number>(settings?.weakWebsiteThreshold ?? 60);
+  const [minAutoAiScore, setMinAutoAiScore] = useState<number>(settings?.minAutoAiScore ?? 65);
+  const [aiRpmDelayMs, setAiRpmDelayMs] = useState<number>(settings?.aiRpmDelayMs ?? 3500);
+  const [autoPipelineOnImport, setAutoPipelineOnImport] = useState<boolean>(
+    settings?.autoPipelineOnImport ?? true,
+  );
+  const [workerEnabled, setWorkerEnabled] = useState<boolean>(settings?.workerEnabled ?? true);
+  const [weights, setWeights] = useState(
+    settings?.scoringWeights ?? {
+      need: 35,
+      commercial: 25,
+      activity: 25,
+      contactability: 15,
+      priorityAMin: 75,
+      priorityBMin: 55,
+    },
+  );
   const [geoUrl, setGeoUrl] = useState<string>(
     settings?.geoleadscraperBackendUrl ?? 'http://localhost:5050',
   );
   const [geoMcpPath, setGeoMcpPath] = useState<string>(settings?.geoleadscraperMcpPath ?? '');
+
+  // Encrypted Secrets Vault state (never holds plaintext from server; only user-typed drafts)
+  const [secretsStatus, setSecretsStatus] = useState<SecretStatusItem[]>([]);
+  const [secretDrafts, setSecretDrafts] = useState<Record<string, string>>({});
+  const [savingSecrets, setSavingSecrets] = useState(false);
+
   const [saving, setSaving] = useState(false);
   const [savedMsg, setSavedMsg] = useState('');
   const [testResult, setTestResult] = useState<{ ok: boolean; text: string } | null>(null);
-  const [testing, setTesting] = useState(false);
+  const [testingProvider, setTestingProvider] = useState<string | null>(null);
+  const [integrityResult, setIntegrityResult] = useState<{
+    ok: boolean;
+    result: string[];
+    pageCount: number;
+    sizeBytes: number;
+  } | null>(null);
+
+  const fetchSecretsStatus = useCallback(async () => {
+    try {
+      const res = await fetch('/api/settings/secrets');
+      if (res.ok) {
+        const data = (await res.json()) as { secrets?: SecretStatusItem[] };
+        setSecretsStatus(data.secrets ?? []);
+      }
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  useEffect(() => {
+    void fetchSecretsStatus();
+  }, [fetchSecretsStatus]);
 
   useEffect(() => {
     if (settings) {
       setWorkspaceName(settings.workspaceName);
       setAiProvider(settings.aiProvider);
+      setAiModels(settings.aiModels);
       setThreshold(settings.weakWebsiteThreshold);
+      setMinAutoAiScore(settings.minAutoAiScore);
+      setAiRpmDelayMs(settings.aiRpmDelayMs);
+      setAutoPipelineOnImport(settings.autoPipelineOnImport);
+      setWorkerEnabled(settings.workerEnabled);
+      setWeights(settings.scoringWeights);
       setGeoUrl(settings.geoleadscraperBackendUrl || 'http://localhost:5050');
       setGeoMcpPath(settings.geoleadscraperMcpPath || '');
     }
   }, [settings]);
 
-  const handleSave = async (e: React.FormEvent) => {
-    e.preventDefault();
+  useEffect(() => {
+    if (aiProvider === 'auto') {
+      setModelOptions([]);
+      return;
+    }
+    let cancelled = false;
+    void (async () => {
+      try {
+        const res = await fetch(`/api/ai/models?provider=${aiProvider}`);
+        if (res.ok && !cancelled) {
+          const data = (await res.json()) as { models?: Array<{ id: string; label: string }> };
+          setModelOptions(data.models ?? []);
+        }
+      } catch {
+        // ignore
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [aiProvider]);
+
+  const handleSave = async (recalcAfter = false) => {
     setSaving(true);
     setSavedMsg('');
     try {
       await onSaveSettings({
         workspaceName,
         aiProvider,
+        aiModels,
         weakWebsiteThreshold: threshold,
+        minAutoAiScore,
+        aiRpmDelayMs,
+        autoPipelineOnImport,
+        workerEnabled,
+        scoringWeights: weights,
         geoleadscraperBackendUrl: geoUrl,
         geoleadscraperMcpPath: geoMcpPath,
       });
-      setSavedMsg('Настройки сохранены в SQLite');
+      if (recalcAfter) {
+        await onRecalculateAll();
+      }
+      setSavedMsg(recalcAfter ? 'Настройки сохранены и все скоры пересчитаны' : 'Настройки сохранены в SQLite');
     } finally {
       setSaving(false);
     }
   };
 
-  const handleApiTest = async () => {
-    setTesting(true);
+  const handleSaveSecrets = async () => {
+    const payload: Record<string, string> = {};
+    for (const [k, v] of Object.entries(secretDrafts)) {
+      if (v.trim()) payload[k] = v.trim();
+    }
+    if (Object.keys(payload).length === 0) return;
+
+    setSavingSecrets(true);
+    setSavedMsg('');
+    try {
+      const res = await fetch('/api/settings/secrets', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ secrets: payload }),
+      });
+      const data = await res.json();
+      if (res.ok) {
+        setSecretsStatus(data.secrets ?? []);
+        setSecretDrafts({});
+        setSavedMsg('Ключи зашифрованы (AES-256-GCM) и сохранены на сервере');
+        await onSaveSettings({});
+      }
+    } finally {
+      setSavingSecrets(false);
+    }
+  };
+
+  const handleClearSecret = async (keyName: string) => {
+    const res = await fetch(`/api/settings/secrets/${encodeURIComponent(keyName)}`, {
+      method: 'DELETE',
+    });
+    if (res.ok) {
+      const data = await res.json();
+      setSecretsStatus(data.secrets ?? []);
+      setSavedMsg(`Ключ ${keyName} удалён из зашифрованного хранилища`);
+      await onSaveSettings({});
+    }
+  };
+
+  const handleTestProvider = async (prov: AiProvider) => {
+    setTestingProvider(prov);
     setTestResult(null);
     try {
-      const res = await onTestApi(aiProvider);
+      const res = await onTestApi(prov);
       setTestResult({ ok: res.ok, text: res.message });
     } catch (err) {
-      setTestResult({
-        ok: false,
-        text: err instanceof Error ? err.message : 'API check failed',
-      });
+      setTestResult({ ok: false, text: err instanceof Error ? err.message : 'Test failed' });
     } finally {
-      setTesting(false);
+      setTestingProvider(null);
+    }
+  };
+
+  const handleTestIntegration = async (kind: 'telegram' | 'webhook') => {
+    setTestingProvider(kind);
+    setTestResult(null);
+    try {
+      const res = await fetch(`/api/automation/test-${kind}`, { method: 'POST' });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Connection test failed');
+      setTestResult({ ok: true, text: data.detail || `${kind} подключен и работает.` });
+    } catch (err) {
+      setTestResult({ ok: false, text: err instanceof Error ? err.message : 'Test failed' });
+    } finally {
+      setTestingProvider(null);
+    }
+  };
+
+  const handleIntegrityCheck = async () => {
+    const res = await fetch('/api/database/integrity-check', { method: 'POST' });
+    if (res.ok) {
+      setIntegrityResult(await res.json());
     }
   };
 
   return (
-    <div className="space-y-5 max-w-2xl">
+    <div className="space-y-5 max-w-4xl">
       <div>
         <h1 className="font-display text-2xl font-semibold text-[#F4F4F5]">Settings</h1>
         <p className="text-xs text-[#8E929B] mt-1">
-          Настройки сохраняются в SQLite. API-ключи провайдеров читаются только на сервере из переменных окружения (Settings &gt; Secrets).
+          Зашифрованное хранилище API-ключей (AES-256-GCM), веса скоринга, автоматизация и обслуживание SQLite.
         </p>
       </div>
 
-      <form
-        onSubmit={handleSave}
-        className="rounded-xl bg-[#1A1B1F] border border-[#25272D] p-5 space-y-4"
-      >
-        <div>
-          <label htmlFor="settings-ws-name" className="block text-xs text-[#A1A5B0] mb-1.5">
-            Workspace Name
-          </label>
-          <input
-            id="settings-ws-name"
-            type="text"
-            value={workspaceName}
-            onChange={(e) => setWorkspaceName(e.target.value)}
-            className="w-full h-9 rounded-lg bg-[#141518] border border-[#2B2D35] px-3 text-xs text-[#F4F4F5]"
-          />
-        </div>
-
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-          <div>
-            <label htmlFor="settings-ai-provider" className="block text-xs text-[#A1A5B0] mb-1.5">
-              Default AI Provider
-            </label>
-            <select
-              id="settings-ai-provider"
-              value={aiProvider}
-              onChange={(e) => setAiProvider(e.target.value as 'gemini' | 'groq')}
-              className="w-full h-9 rounded-lg bg-[#141518] border border-[#2B2D35] px-3 text-xs text-[#F4F4F5]"
+      {/* 4 Tabs */}
+      <div className="flex flex-wrap gap-2 border-b border-[#25272D] pb-3" role="tablist">
+        {[
+          { id: 'ai_keys' as SettingsTab, label: 'AI & API Keys', icon: KeyRound },
+          { id: 'scoring' as SettingsTab, label: 'Lead Scoring', icon: ShieldCheck },
+          { id: 'automation' as SettingsTab, label: 'Automation', icon: RefreshCw },
+          { id: 'database' as SettingsTab, label: 'Database', icon: Database },
+        ].map((item) => {
+          const Icon = item.icon;
+          const active = tab === item.id;
+          return (
+            <button
+              key={item.id}
+              type="button"
+              role="tab"
+              aria-selected={active}
+              onClick={() => setTab(item.id)}
+              className={`inline-flex items-center gap-1.5 h-8.5 px-3.5 rounded-lg text-xs font-medium border ${
+                active
+                  ? 'bg-[#FF7A45] border-[#FF7A45] text-[#141518] font-semibold'
+                  : 'bg-[#1A1B1F] border-[#272930] text-[#A1A5B0] hover:text-white'
+              }`}
             >
-              <option value="gemini">Google Gemini (GEMINI_API_KEY)</option>
-              <option value="groq">Groq (GROQ_API_KEY)</option>
-            </select>
+              <Icon className="w-3.5 h-3.5" />
+              <span>{item.label}</span>
+            </button>
+          );
+        })}
+      </div>
+
+      {savedMsg && (
+        <div className="rounded-lg bg-[#22C55E]/10 border border-[#22C55E]/30 px-3.5 py-2 text-xs text-[#22C55E]">
+          {savedMsg}
+        </div>
+      )}
+
+      {testResult && (
+        <div
+          className={`rounded-lg px-3.5 py-2.5 text-xs flex items-center gap-2 ${
+            testResult.ok
+              ? 'bg-[#22C55E]/10 border border-[#22C55E]/30 text-[#22C55E]'
+              : 'bg-[#EF4444]/10 border border-[#EF4444]/30 text-[#EF4444]'
+          }`}
+        >
+          {testResult.ok ? <CheckCircle2 className="w-4 h-4 shrink-0" /> : <AlertCircle className="w-4 h-4 shrink-0" />}
+          <span>{testResult.text}</span>
+        </div>
+      )}
+
+      {/* Tab 1: AI & API Keys */}
+      {tab === 'ai_keys' && (
+        <div className="space-y-5">
+          <div className="rounded-xl bg-[#1A1B1F] border border-[#25272D] p-5 space-y-4">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div>
+                <label htmlFor="settings-ws-name" className="block text-xs text-[#A1A5B0] mb-1.5">
+                  Workspace Name
+                </label>
+                <input
+                  id="settings-ws-name"
+                  type="text"
+                  value={workspaceName}
+                  onChange={(e) => setWorkspaceName(e.target.value)}
+                  className="w-full h-9 rounded-lg bg-[#141518] border border-[#2B2D35] px-3 text-xs text-[#F4F4F5]"
+                />
+              </div>
+
+              <div>
+                <label htmlFor="settings-ai-provider" className="block text-xs text-[#A1A5B0] mb-1.5">
+                  Default AI Provider
+                </label>
+                <select
+                  id="settings-ai-provider"
+                  value={aiProvider}
+                  onChange={(e) => setAiProvider(e.target.value as AiProvider)}
+                  className="w-full h-9 rounded-lg bg-[#141518] border border-[#2B2D35] px-3 text-xs text-[#F4F4F5]"
+                >
+                  <option value="auto">Auto Failover (Gemini → Groq → OpenRouter → Ollama)</option>
+                  <option value="gemini">Google Gemini</option>
+                  <option value="groq">Groq (gpt-oss-120b)</option>
+                  <option value="openrouter">OpenRouter (:free)</option>
+                  <option value="ollama">Ollama (Local)</option>
+                </select>
+              </div>
+            </div>
+
+            {aiProvider !== 'auto' && (
+              <div>
+                <label htmlFor="settings-ai-model" className="block text-xs text-[#A1A5B0] mb-1.5">
+                  Model for {aiProvider}
+                </label>
+                {modelOptions.length > 0 ? (
+                  <select
+                    id="settings-ai-model"
+                    value={aiModels[aiProvider]}
+                    onChange={(e) =>
+                      setAiModels((prev) => ({ ...prev, [aiProvider]: e.target.value }))
+                    }
+                    className="w-full h-9 rounded-lg bg-[#141518] border border-[#2B2D35] px-3 text-xs text-[#F4F4F5]"
+                  >
+                    {modelOptions.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.label}
+                      </option>
+                    ))}
+                  </select>
+                ) : (
+                  <input
+                    id="settings-ai-model"
+                    type="text"
+                    value={aiModels[aiProvider]}
+                    onChange={(e) =>
+                      setAiModels((prev) => ({ ...prev, [aiProvider]: e.target.value }))
+                    }
+                    className="w-full h-9 rounded-lg bg-[#141518] border border-[#2B2D35] px-3 text-xs text-[#F4F4F5]"
+                  />
+                )}
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-2 border-t border-[#25272D]">
+              <div>
+                <label htmlFor="settings-geo-url" className="block text-xs text-[#A1A5B0] mb-1.5">
+                  GeoLeadScraper Backend URL
+                </label>
+                <input
+                  id="settings-geo-url"
+                  type="url"
+                  value={geoUrl}
+                  onChange={(e) => setGeoUrl(e.target.value)}
+                  placeholder="http://localhost:5050"
+                  className="w-full h-9 rounded-lg bg-[#141518] border border-[#2B2D35] px-3 text-xs text-[#F4F4F5] font-mono"
+                />
+              </div>
+
+              <div>
+                <label htmlFor="settings-geo-mcp" className="block text-xs text-[#A1A5B0] mb-1.5">
+                  MCP Server Script Path
+                </label>
+                <input
+                  id="settings-geo-mcp"
+                  type="text"
+                  value={geoMcpPath}
+                  onChange={(e) => setGeoMcpPath(e.target.value)}
+                  placeholder="Auto-detected mcp-server.mjs"
+                  className="w-full h-9 rounded-lg bg-[#141518] border border-[#2B2D35] px-3 text-xs text-[#F4F4F5] font-mono"
+                />
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 pt-1">
+              <button
+                type="button"
+                disabled={saving}
+                onClick={() => void handleSave(false)}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#FF7A45] hover:bg-[#FF682C] text-[#141518] text-xs font-semibold"
+              >
+                <Save className="w-3.5 h-3.5" />
+                <span>{saving ? 'Saving...' : 'Save Settings'}</span>
+              </button>
+              {(['gemini', 'groq', 'openrouter', 'ollama'] as ConcreteAiProvider[]).map((p) => (
+                <button
+                  key={p}
+                  type="button"
+                  disabled={testingProvider === p}
+                  onClick={() => void handleTestProvider(p)}
+                  className="px-3 py-2 rounded-lg bg-[#26282E] hover:bg-[#31343C] text-xs font-medium text-[#E4E4E7]"
+                >
+                  {testingProvider === p ? '...' : `Test ${p}`}
+                </button>
+              ))}
+              <button
+                type="button"
+                disabled={testingProvider === 'telegram'}
+                onClick={() => void handleTestIntegration('telegram')}
+                className="px-3 py-2 rounded-lg bg-[#26282E] hover:bg-[#31343C] text-xs font-medium text-[#E4E4E7]"
+              >
+                {testingProvider === 'telegram' ? '...' : 'Test Telegram'}
+              </button>
+              <button
+                type="button"
+                disabled={testingProvider === 'webhook'}
+                onClick={() => void handleTestIntegration('webhook')}
+                className="px-3 py-2 rounded-lg bg-[#26282E] hover:bg-[#31343C] text-xs font-medium text-[#E4E4E7]"
+              >
+                {testingProvider === 'webhook' ? '...' : 'Test Webhook'}
+              </button>
+            </div>
           </div>
 
-          <div>
-            <label htmlFor="settings-weak-threshold" className="block text-xs text-[#A1A5B0] mb-1.5">
-              Weak Website Score Threshold (&lt; {threshold})
+          {/* Encrypted Secrets Vault */}
+          <div className="rounded-xl bg-[#1A1B1F] border border-[#25272D] p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="text-sm font-semibold text-[#F4F4F5]">
+                  Encrypted API Keys Vault (AES-256-GCM)
+                </h2>
+                <p className="text-[11px] text-[#8E929B]">
+                  Сервер никогда не возвращает сохранённые ключи в открытом виде — только замаскированный статус.
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={savingSecrets || Object.values(secretDrafts).every((v) => !v.trim())}
+                onClick={() => void handleSaveSecrets()}
+                className="inline-flex items-center gap-1.5 h-8.5 px-3.5 rounded-lg bg-[#FF7A45] hover:bg-[#FF682C] text-[#141518] text-xs font-semibold disabled:opacity-40"
+              >
+                <KeyRound className="w-3.5 h-3.5" />
+                <span>{savingSecrets ? 'Encrypting...' : 'Save Keys'}</span>
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              {SECRET_META.map((item) => {
+                const st = secretsStatus.find((s) => s.keyName === item.keyName);
+                const draft = secretDrafts[item.keyName] ?? '';
+                return (
+                  <div
+                    key={item.keyName}
+                    className="rounded-lg bg-[#141518] border border-[#262830] p-3 space-y-1.5 text-xs"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <label htmlFor={`secret-${item.keyName}`} className="font-medium text-[#E4E4E7]">
+                        {item.label}
+                      </label>
+                      {st?.configured ? (
+                        <span className="text-[11px] font-mono text-[#22C55E]">
+                          {st.masked} ({st.source})
+                        </span>
+                      ) : (
+                        <span className="text-[11px] text-[#737782]">Not set</span>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <input
+                        id={`secret-${item.keyName}`}
+                        type={item.keyName.includes('URL') || item.keyName === 'TELEGRAM_CHAT_ID' ? 'text' : 'password'}
+                        value={draft}
+                        onChange={(e) =>
+                          setSecretDrafts((prev) => ({ ...prev, [item.keyName]: e.target.value }))
+                        }
+                        placeholder={st?.configured ? `Configured (${st.masked}) — введите новый для замены` : item.placeholder}
+                        className="flex-1 h-8 rounded bg-[#1A1B1F] border border-[#2B2D35] px-2.5 text-xs text-[#F4F4F5] font-mono"
+                      />
+                      {st?.source === 'ui' && (
+                        <button
+                          type="button"
+                          onClick={() => void handleClearSecret(item.keyName)}
+                          aria-label={`Clear ${item.keyName}`}
+                          className="h-8 px-2.5 rounded bg-[#23252B] hover:bg-[#EF4444]/20 text-[11px] text-[#A1A5B0] hover:text-[#EF4444]"
+                        >
+                          Clear
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Tab 2: Lead Scoring */}
+      {tab === 'scoring' && (
+        <div className="rounded-xl bg-[#1A1B1F] border border-[#25272D] p-5 space-y-4 text-xs">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+            <div>
+              <label htmlFor="w-need" className="block text-[#A1A5B0] mb-1">Need Weight (max 35 default)</label>
+              <input
+                id="w-need"
+                type="number"
+                min={0}
+                max={100}
+                value={weights.need}
+                onChange={(e) => setWeights((p) => ({ ...p, need: Number(e.target.value) }))}
+                className="w-full h-9 rounded-lg bg-[#141518] border border-[#2B2D35] px-3 text-[#F4F4F5] tabular-nums"
+              />
+            </div>
+            <div>
+              <label htmlFor="w-comm" className="block text-[#A1A5B0] mb-1">Commercial Weight (25)</label>
+              <input
+                id="w-comm"
+                type="number"
+                min={0}
+                max={100}
+                value={weights.commercial}
+                onChange={(e) => setWeights((p) => ({ ...p, commercial: Number(e.target.value) }))}
+                className="w-full h-9 rounded-lg bg-[#141518] border border-[#2B2D35] px-3 text-[#F4F4F5] tabular-nums"
+              />
+            </div>
+            <div>
+              <label htmlFor="w-act" className="block text-[#A1A5B0] mb-1">Activity Weight (25)</label>
+              <input
+                id="w-act"
+                type="number"
+                min={0}
+                max={100}
+                value={weights.activity}
+                onChange={(e) => setWeights((p) => ({ ...p, activity: Number(e.target.value) }))}
+                className="w-full h-9 rounded-lg bg-[#141518] border border-[#2B2D35] px-3 text-[#F4F4F5] tabular-nums"
+              />
+            </div>
+            <div>
+              <label htmlFor="w-cont" className="block text-[#A1A5B0] mb-1">Contactability Weight (15)</label>
+              <input
+                id="w-cont"
+                type="number"
+                min={0}
+                max={100}
+                value={weights.contactability}
+                onChange={(e) => setWeights((p) => ({ ...p, contactability: Number(e.target.value) }))}
+                className="w-full h-9 rounded-lg bg-[#141518] border border-[#2B2D35] px-3 text-[#F4F4F5] tabular-nums"
+              />
+            </div>
+            <div>
+              <label htmlFor="p-a-min" className="block text-[#A1A5B0] mb-1">Priority A Min Score (&gt;=)</label>
+              <input
+                id="p-a-min"
+                type="number"
+                min={50}
+                max={100}
+                value={weights.priorityAMin}
+                onChange={(e) => setWeights((p) => ({ ...p, priorityAMin: Number(e.target.value) }))}
+                className="w-full h-9 rounded-lg bg-[#141518] border border-[#2B2D35] px-3 text-[#F4F4F5] tabular-nums"
+              />
+            </div>
+            <div>
+              <label htmlFor="p-b-min" className="block text-[#A1A5B0] mb-1">Priority B Min Score (&gt;=)</label>
+              <input
+                id="p-b-min"
+                type="number"
+                min={20}
+                max={99}
+                value={weights.priorityBMin}
+                onChange={(e) => setWeights((p) => ({ ...p, priorityBMin: Number(e.target.value) }))}
+                className="w-full h-9 rounded-lg bg-[#141518] border border-[#2B2D35] px-3 text-[#F4F4F5] tabular-nums"
+              />
+            </div>
+          </div>
+
+          <div className="max-w-xs">
+            <label htmlFor="settings-weak-threshold" className="block text-[#A1A5B0] mb-1">
+              Weak Website Audit Threshold (&lt; {threshold})
             </label>
             <input
               id="settings-weak-threshold"
@@ -938,124 +1682,135 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               max={95}
               value={threshold}
               onChange={(e) => setThreshold(Number(e.target.value))}
-              className="w-full h-9 rounded-lg bg-[#141518] border border-[#2B2D35] px-3 text-xs text-[#F4F4F5] tabular-nums"
+              className="w-full h-9 rounded-lg bg-[#141518] border border-[#2B2D35] px-3 text-[#F4F4F5] tabular-nums"
             />
           </div>
-        </div>
-
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-2 border-t border-[#25272D]">
-          <div>
-            <label htmlFor="settings-geo-url" className="block text-xs text-[#A1A5B0] mb-1.5">
-              GeoLeadScraper Backend URL
-            </label>
-            <input
-              id="settings-geo-url"
-              type="url"
-              value={geoUrl}
-              onChange={(e) => setGeoUrl(e.target.value)}
-              placeholder="http://localhost:5050"
-              className="w-full h-9 rounded-lg bg-[#141518] border border-[#2B2D35] px-3 text-xs text-[#F4F4F5] font-mono"
-            />
-          </div>
-
-          <div>
-            <label htmlFor="settings-geo-mcp" className="block text-xs text-[#A1A5B0] mb-1.5">
-              MCP Server Script Path
-            </label>
-            <input
-              id="settings-geo-mcp"
-              type="text"
-              value={geoMcpPath}
-              onChange={(e) => setGeoMcpPath(e.target.value)}
-              placeholder="Auto-detected mcp-server.mjs"
-              className="w-full h-9 rounded-lg bg-[#141518] border border-[#2B2D35] px-3 text-xs text-[#F4F4F5] font-mono"
-            />
-          </div>
-        </div>
-
-        <div className="rounded-lg bg-[#151619] border border-[#24262C] p-3.5 space-y-2 text-xs">
-          <div className="font-medium text-[#E4E4E7]">Server Secrets Status</div>
-          <div className="flex items-center justify-between">
-            <span className="text-[#8E929B]">GEMINI_API_KEY</span>
-            <span
-              className={
-                settings?.providers.geminiConfigured ? 'text-[#22C55E] font-medium' : 'text-[#F59E0B]'
-              }
-            >
-              {settings?.providers.geminiConfigured ? 'Configured on server' : 'Not configured'}
-            </span>
-          </div>
-          <div className="flex items-center justify-between">
-            <span className="text-[#8E929B]">GROQ_API_KEY</span>
-            <span
-              className={
-                settings?.providers.groqConfigured ? 'text-[#22C55E] font-medium' : 'text-[#8E929B]'
-              }
-            >
-              {settings?.providers.groqConfigured ? 'Configured on server' : 'Not configured'}
-            </span>
-          </div>
-          {engineDiagnostics && (
-            <>
-              {(
-                [
-                  ['GOOGLE_PLACES_API_KEY', engineDiagnostics.secretsStatus.googlePlacesConfigured],
-                  ['TWOGIS_API_KEY', engineDiagnostics.secretsStatus.twoGisApiConfigured],
-                  ['YANDEX_MAPS_API_KEY', engineDiagnostics.secretsStatus.yandexMapsApiConfigured],
-                  ['AVITO_CLIENT_ID / SECRET', engineDiagnostics.secretsStatus.avitoApiConfigured],
-                  ['VK_ACCESS_TOKEN', engineDiagnostics.secretsStatus.vkTokenConfigured],
-                ] as const
-              ).map(([envName, isSet]) => (
-                <div key={envName} className="flex items-center justify-between pt-1 border-t border-[#202229]">
-                  <span className="text-[#8E929B] font-mono">{envName}</span>
-                  <span className={isSet ? 'text-[#22C55E] font-medium' : 'text-[#8E929B]'}>
-                    {isSet ? 'Configured on server' : 'Not configured'}
-                  </span>
-                </div>
-              ))}
-            </>
-          )}
-        </div>
-
-        <div className="flex flex-wrap items-center gap-3 pt-1">
-          <button
-            type="submit"
-            disabled={saving}
-            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#FF7A45] hover:bg-[#FF682C] text-[#141518] text-xs font-semibold"
-          >
-            <Save className="w-3.5 h-3.5" />
-            <span>{saving ? 'Saving...' : 'Save Settings'}</span>
-          </button>
 
           <button
             type="button"
-            disabled={testing}
-            onClick={handleApiTest}
-            className="px-4 py-2 rounded-lg bg-[#26282E] hover:bg-[#31343C] text-xs font-medium text-[#F4F4F5]"
+            disabled={saving}
+            onClick={() => void handleSave(true)}
+            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#FF7A45] hover:bg-[#FF682C] text-[#141518] font-semibold"
           >
-            {testing ? 'Testing...' : 'API Test'}
+            <Save className="w-3.5 h-3.5" />
+            <span>{saving ? 'Saving...' : 'Save & Recalculate All Scores'}</span>
           </button>
-
-          {savedMsg && <span className="text-xs text-[#22C55E]">{savedMsg}</span>}
         </div>
+      )}
 
-        {testResult && (
-          <div
-            className={`rounded-lg px-3.5 py-2.5 text-xs flex items-center gap-2 ${
-              testResult.ok
-                ? 'bg-[#22C55E]/10 border border-[#22C55E]/30 text-[#22C55E]'
-                : 'bg-[#EF4444]/10 border border-[#EF4444]/30 text-[#EF4444]'
-            }`}
-          >
-            {testResult.ok ? (
-              <CheckCircle2 className="w-4 h-4 shrink-0" />
-            ) : (
-              <AlertCircle className="w-4 h-4 shrink-0" />
-            )}
-            <span>{testResult.text}</span>
+      {/* Tab 3: Automation */}
+      {tab === 'automation' && (
+        <div className="rounded-xl bg-[#1A1B1F] border border-[#25272D] p-5 space-y-4 text-xs">
+          <div className="space-y-2.5">
+            <label className="flex items-center gap-2.5 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={workerEnabled}
+                onChange={(e) => setWorkerEnabled(e.target.checked)}
+                className="accent-[#FF7A45]"
+              />
+              <span className="text-[#E4E4E7] font-medium">Фоновый воркер очереди активен (2.5s poll)</span>
+            </label>
+
+            <label className="flex items-center gap-2.5 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={autoPipelineOnImport}
+                onChange={(e) => setAutoPipelineOnImport(e.target.checked)}
+                className="accent-[#FF7A45]"
+              />
+              <span className="text-[#E4E4E7] font-medium">
+                Автоматический pipeline после импорта / парсинга (Enrich → Audit → Score → AI → Telegram)
+              </span>
+            </label>
           </div>
-        )}
-      </form>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div>
+              <label htmlFor="min-auto-ai" className="block text-[#A1A5B0] mb-1">
+                Минимальный Lead Score для авто-запуска AI
+              </label>
+              <input
+                id="min-auto-ai"
+                type="number"
+                min={0}
+                max={100}
+                value={minAutoAiScore}
+                onChange={(e) => setMinAutoAiScore(Number(e.target.value))}
+                className="w-full h-9 rounded-lg bg-[#141518] border border-[#2B2D35] px-3 text-[#F4F4F5] tabular-nums"
+              />
+            </div>
+            <div>
+              <label htmlFor="ai-rpm-delay" className="block text-[#A1A5B0] mb-1">
+                Задержка между AI-задачами в очереди (мс)
+              </label>
+              <input
+                id="ai-rpm-delay"
+                type="number"
+                min={500}
+                max={60000}
+                value={aiRpmDelayMs}
+                onChange={(e) => setAiRpmDelayMs(Number(e.target.value))}
+                className="w-full h-9 rounded-lg bg-[#141518] border border-[#2B2D35] px-3 text-[#F4F4F5] tabular-nums"
+              />
+            </div>
+          </div>
+
+          <button
+            type="button"
+            disabled={saving}
+            onClick={() => void handleSave(false)}
+            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#FF7A45] hover:bg-[#FF682C] text-[#141518] font-semibold"
+          >
+            <Save className="w-3.5 h-3.5" />
+            <span>Save Automation Settings</span>
+          </button>
+        </div>
+      )}
+
+      {/* Tab 4: Database */}
+      {tab === 'database' && (
+        <div className="rounded-xl bg-[#1A1B1F] border border-[#25272D] p-5 space-y-4 text-xs">
+          <div>
+            <h2 className="text-sm font-semibold text-[#F4F4F5]">Обслуживание и резервное копирование SQLite</h2>
+            <p className="text-[#8E929B] mt-1">
+              Скачивание файла базы данных выполняет <code className="text-[#E4E4E7]">PRAGMA wal_checkpoint(TRUNCATE)</code> перед отправкой.
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-3">
+            <a
+              href="/api/database/backup"
+              className="inline-flex items-center gap-1.5 h-9 px-4 rounded-lg bg-[#FF7A45] hover:bg-[#FF682C] text-[#141518] font-semibold"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span>Download SQLite Backup (.db)</span>
+            </a>
+
+            <button
+              type="button"
+              onClick={() => void handleIntegrityCheck()}
+              className="inline-flex items-center gap-1.5 h-9 px-4 rounded-lg bg-[#26282E] hover:bg-[#31343C] text-[#F4F4F5] font-medium"
+            >
+              <ShieldCheck className="w-3.5 h-3.5 text-[#22C55E]" />
+              <span>Run PRAGMA integrity_check</span>
+            </button>
+          </div>
+
+          {integrityResult && (
+            <div
+              className={`rounded-lg p-3 border ${
+                integrityResult.ok
+                  ? 'bg-[#22C55E]/10 border-[#22C55E]/30 text-[#22C55E]'
+                  : 'bg-[#EF4444]/10 border-[#EF4444]/30 text-[#EF4444]'
+              }`}
+            >
+              Status: {integrityResult.result.join(', ')} · Pages: {integrityResult.pageCount} · Size:{' '}
+              {(integrityResult.sizeBytes / 1024).toFixed(1)} KB
+            </div>
+          )}
+        </div>
+      )}
     </div>
   );
 };

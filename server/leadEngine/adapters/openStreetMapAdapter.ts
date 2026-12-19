@@ -6,6 +6,7 @@
  * ZERO API keys, ZERO Chrome/Brave extensions, and ZERO external GeoLeadScraper backend.
  */
 import type { DatabaseSync } from 'node:sqlite';
+import { geocodeCityBounds } from '../../leadCollectors.ts';
 import type { AdapterAvailability, AdapterSearchContext, LeadRecord } from '../types.ts';
 import { BaseSourceAdapter } from './baseAdapter.ts';
 
@@ -354,33 +355,14 @@ export class OpenStreetMapAdapter extends BaseSourceAdapter {
     ctx.onLog(`OpenStreetMap: определение границ "${locationQuery}"...`);
     ctx.onProgress({ phase: 'resolving_city', current: 0, total: targetLimit, indeterminate: true });
 
-    const nomCityUrl = new URL('https://nominatim.openstreetmap.org/search');
-    nomCityUrl.searchParams.set('q', locationQuery);
-    nomCityUrl.searchParams.set('format', 'jsonv2');
-    nomCityUrl.searchParams.set('limit', '1');
-    nomCityUrl.searchParams.set('addressdetails', '1');
-
-    const nomRes = await fetch(nomCityUrl, {
-      signal: AbortSignal.any([signal, AbortSignal.timeout(12_000)]),
-      headers: { 'User-Agent': USER_AGENT, Accept: 'application/json', 'Accept-Language': 'ru,en' },
-    });
-    if (!nomRes.ok) {
-      throw new Error(`Nominatim HTTP ${nomRes.status} while resolving "${locationQuery}"`);
-    }
-    const nomData = (await nomRes.json()) as NominatimItem[];
-    const cityPlace = nomData[0];
-
-    let viewbox: string | null = null;
-    let areaFilter = '';
-    let centerLat: number | null = cityPlace?.lat ? Number(cityPlace.lat) : null;
-    let centerLon: number | null = cityPlace?.lon ? Number(cityPlace.lon) : null;
-
-    if (cityPlace?.boundingbox?.length === 4) {
-      const [south, north, west, east] = cityPlace.boundingbox;
-      viewbox = `${west},${north},${east},${south}`;
-      areaFilter = `(${south},${west},${north},${east})`;
-      ctx.onLog(`OpenStreetMap: область найдена (${cityPlace.display_name || locationQuery})`);
-    }
+    const cityBounds = await geocodeCityBounds(locationQuery, { signal });
+    const viewbox = `${cityBounds.west},${cityBounds.north},${cityBounds.east},${cityBounds.south}`;
+    const areaFilter = `(${cityBounds.south},${cityBounds.west},${cityBounds.north},${cityBounds.east})`;
+    const centerLat: number | null = cityBounds.lat;
+    const centerLon: number | null = cityBounds.lon;
+    ctx.onLog(
+      `OpenStreetMap: область найдена через ${cityBounds.provider} (${cityBounds.displayName})`,
+    );
 
     const collected: LeadRecord[] = [];
     const seenIds = new Set<string>();

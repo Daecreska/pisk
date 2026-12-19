@@ -1353,3 +1353,85 @@ test('startServer exposes /api/search/sources, /api/settings auto-AI flags, /api
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+import { clearCityBoundsCache, geocodeCityBounds } from '../../server/leadCollectors';
+
+test('geocodeCityBounds caches city bounds and falls back to Photon and Open-Meteo on Nominatim HTTP 629', async () => {
+  const origFetch = globalThis.fetch;
+  clearCityBoundsCache();
+  let calls = 0;
+
+  try {
+    // 1) Nominatim returns 629 -> Photon place:city succeeds -> second call uses cache
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      calls++;
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes('nominatim.openstreetmap.org')) {
+        return { ok: false, status: 629, json: async () => ({}) } as Response;
+      }
+      if (url.includes('photon.komoot.io')) {
+        return new Response(
+          JSON.stringify({
+            features: [
+              {
+                geometry: { coordinates: [27.5618, 53.9025] },
+                properties: {
+                  name: 'Мінск',
+                  country: 'Беларусь',
+                  type: 'city',
+                  osm_value: 'city',
+                  extent: [27.374, 53.972, 28.08, 53.794],
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response('Unexpected', { status: 500 });
+    }) as typeof fetch;
+
+    const r1 = await geocodeCityBounds('Минск');
+    assert.equal(r1.provider, 'photon');
+    assert.ok(r1.lat > 53.8 && r1.lat < 54.0);
+    assert.equal(calls, 2);
+
+    const r2 = await geocodeCityBounds('минск');
+    assert.equal(r2.provider, 'photon');
+    assert.equal(calls, 2); // served from cache!
+
+    // 2) Both Nominatim (629) and Photon (503) fail -> Open-Meteo succeeds picking highest population
+    clearCityBoundsCache();
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes('nominatim.openstreetmap.org')) {
+        return { ok: false, status: 629, json: async () => ({}) } as Response;
+      }
+      if (url.includes('photon.komoot.io')) {
+        return new Response('Unavailable', { status: 503 });
+      }
+      if (url.includes('geocoding-api.open-meteo.com')) {
+        return new Response(
+          JSON.stringify({
+            results: [
+              { name: 'Минск', country: 'Россия', latitude: 57.09, longitude: 93.33 },
+              { name: 'Минск', country: 'Беларусь', latitude: 53.9, longitude: 27.56, population: 1742124 },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response('Unexpected', { status: 500 });
+    }) as typeof fetch;
+
+    const r3 = await geocodeCityBounds('Минск');
+    assert.equal(r3.provider, 'open-meteo');
+    assert.equal(r3.lat, 53.9);
+    assert.equal(r3.lon, 27.56);
+    assert.ok(r3.displayName.includes('Беларусь'));
+  } finally {
+    globalThis.fetch = origFetch;
+    clearCityBoundsCache();
+  }
+});
+

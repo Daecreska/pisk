@@ -37,52 +37,244 @@ function resolveOsmTagFilters(category: string): Array<[string, string]> {
   return [];
 }
 
-async function geocodeCityBounds(city: string): Promise<{
+export interface CityBounds {
   south: number;
   west: number;
   north: number;
   east: number;
   lat: number;
   lon: number;
-}> {
-  const url = `https://nominatim.openstreetmap.org/search?format=json&limit=1&q=${encodeURIComponent(city)}`;
-  const res = await fetch(url, {
-    signal: AbortSignal.timeout(10000),
-    headers: { 'User-Agent': 'LeadHunter/2.0 (headless-lead-collector)' },
-  });
-  if (!res.ok) {
-    throw new Error(`Nominatim geocoder returned HTTP ${res.status}`);
-  }
-  const items = (await res.json()) as Array<{
-    lat: string;
-    lon: string;
-    boundingbox?: [string, string, string, string];
-  }>;
-  if (!items.length) {
-    throw new Error(`Город или регион "${city}" не найден в OpenStreetMap Nominatim.`);
-  }
-  const first = items[0];
-  const lat = Number(first.lat);
-  const lon = Number(first.lon);
-  const bb = first.boundingbox;
-  if (bb && bb.length === 4) {
-    return {
-      south: Number(bb[0]),
-      north: Number(bb[1]),
-      west: Number(bb[2]),
-      east: Number(bb[3]),
-      lat,
-      lon,
-    };
-  }
+  displayName: string;
+  provider: 'nominatim' | 'photon' | 'open-meteo';
+}
+
+const CITY_BOUNDS_CACHE = new Map<string, { bounds: CityBounds; expiresAt: number }>();
+const CITY_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
+let lastNominatimRequestAt = 0;
+
+const OSM_USER_AGENT = 'LeadHunter/2.0 (B2B OpenStreetMap lookup; desktop app)';
+
+function boundsFromPoint(lat: number, lon: number, deltaLat = 0.12, deltaLon = 0.15) {
   return {
-    south: lat - 0.12,
-    north: lat + 0.12,
-    west: lon - 0.15,
-    east: lon + 0.15,
+    south: lat - deltaLat,
+    north: lat + deltaLat,
+    west: lon - deltaLon,
+    east: lon + deltaLon,
     lat,
     lon,
   };
+}
+
+function combineSignal(external: AbortSignal | undefined, timeoutMs: number): AbortSignal {
+  const timeout = AbortSignal.timeout(timeoutMs);
+  return external ? AbortSignal.any([external, timeout]) : timeout;
+}
+
+async function waitForNominatimSlot(signal?: AbortSignal): Promise<void> {
+  const elapsed = Date.now() - lastNominatimRequestAt;
+  const waitMs = 1100 - elapsed;
+  if (waitMs > 0) {
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(resolve, waitMs);
+      signal?.addEventListener(
+        'abort',
+        () => {
+          clearTimeout(timer);
+          reject(new Error('Search cancelled by user.'));
+        },
+        { once: true },
+      );
+    });
+  }
+  lastNominatimRequestAt = Date.now();
+}
+
+export async function geocodeCityBounds(
+  city: string,
+  options: { signal?: AbortSignal; forceRefresh?: boolean } = {},
+): Promise<CityBounds> {
+  const trimmed = city.trim();
+  if (!trimmed) {
+    throw new Error('Укажите город или регион.');
+  }
+  const cacheKey = trimmed.toLowerCase();
+  if (!options.forceRefresh) {
+    const cached = CITY_BOUNDS_CACHE.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) {
+      return cached.bounds;
+    }
+  }
+
+  const errors: string[] = [];
+
+  // 1) Primary: OpenStreetMap Nominatim (polite 1.1s spacing)
+  try {
+    await waitForNominatimSlot(options.signal);
+    const url = `https://nominatim.openstreetmap.org/search?format=jsonv2&limit=1&addressdetails=1&q=${encodeURIComponent(trimmed)}`;
+    const res = await fetch(url, {
+      signal: combineSignal(options.signal, 10_000),
+      headers: {
+        'User-Agent': OSM_USER_AGENT,
+        Accept: 'application/json',
+        'Accept-Language': 'ru,en',
+      },
+    });
+    if (!res.ok) {
+      errors.push(`Nominatim HTTP ${res.status}`);
+    } else {
+      const items = (await res.json()) as Array<{
+        lat: string;
+        lon: string;
+        display_name?: string;
+        boundingbox?: [string, string, string, string];
+      }>;
+      const first = items[0];
+      if (first) {
+        const lat = Number(first.lat);
+        const lon = Number(first.lon);
+        const bb = first.boundingbox;
+        const rect =
+          bb && bb.length === 4
+            ? {
+                south: Number(bb[0]),
+                north: Number(bb[1]),
+                west: Number(bb[2]),
+                east: Number(bb[3]),
+                lat,
+                lon,
+              }
+            : boundsFromPoint(lat, lon);
+        const result: CityBounds = {
+          ...rect,
+          displayName: first.display_name || trimmed,
+          provider: 'nominatim',
+        };
+        CITY_BOUNDS_CACHE.set(cacheKey, { bounds: result, expiresAt: Date.now() + CITY_CACHE_TTL_MS });
+        return result;
+      }
+      errors.push('Nominatim: город не найден');
+    }
+  } catch (err) {
+    if (options.signal?.aborted) throw err;
+    errors.push(`Nominatim: ${err instanceof Error ? err.message : String(err)}`);
+  }
+
+  // 2) Fallback: Photon (preferring place:city -> place:town -> unconstrained settlement match)
+  const photonQueries = [
+    `https://photon.komoot.io/api/?q=${encodeURIComponent(trimmed)}&osm_tag=place:city&limit=3`,
+    `https://photon.komoot.io/api/?q=${encodeURIComponent(trimmed)}&osm_tag=place:town&limit=3`,
+    `https://photon.komoot.io/api/?q=${encodeURIComponent(trimmed)}&limit=5`,
+  ];
+  for (const photonUrl of photonQueries) {
+    try {
+      const res = await fetch(photonUrl, {
+        signal: combineSignal(options.signal, 10_000),
+        headers: {
+          'User-Agent': OSM_USER_AGENT,
+          Accept: 'application/json',
+        },
+      });
+      if (!res.ok) {
+        errors.push(`Photon HTTP ${res.status}`);
+        break;
+      }
+      const data = (await res.json()) as {
+        features?: Array<{
+          geometry?: { coordinates?: [number, number] };
+          properties?: {
+            name?: string;
+            country?: string;
+            osm_value?: string;
+            type?: string;
+            extent?: [number, number, number, number];
+          };
+        }>;
+      };
+      const features = data.features ?? [];
+      const best =
+        features.find((f) => f.properties?.type === 'city' || f.properties?.osm_value === 'city') ??
+        features.find((f) => f.properties?.type === 'town' || f.properties?.osm_value === 'town') ??
+        (photonUrl.includes('osm_tag=') ? features[0] : features.find((f) => f.properties?.osm_value !== 'street'));
+
+      const coords = best?.geometry?.coordinates;
+      if (best && coords && coords.length === 2) {
+        const lon = Number(coords[0]);
+        const lat = Number(coords[1]);
+        const ext = best.properties?.extent; // [west, north, east, south]
+        const rect =
+          ext && ext.length === 4
+            ? {
+                west: Number(ext[0]),
+                north: Number(ext[1]),
+                east: Number(ext[2]),
+                south: Number(ext[3]),
+                lat,
+                lon,
+              }
+            : boundsFromPoint(lat, lon);
+        const result: CityBounds = {
+          ...rect,
+          displayName: [best.properties?.name || trimmed, best.properties?.country].filter(Boolean).join(', '),
+          provider: 'photon',
+        };
+        CITY_BOUNDS_CACHE.set(cacheKey, { bounds: result, expiresAt: Date.now() + CITY_CACHE_TTL_MS });
+        return result;
+      }
+    } catch (err) {
+      if (options.signal?.aborted) throw err;
+      errors.push(`Photon: ${err instanceof Error ? err.message : String(err)}`);
+      break;
+    }
+  }
+
+  // 3) Fallback: Open-Meteo Geocoding (independent of OSM infrastructure)
+  try {
+    const meteoName = trimmed.split(',')[0]?.trim() || trimmed;
+    const meteoUrl = `https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(meteoName)}&count=5&language=ru`;
+    const res = await fetch(meteoUrl, {
+      signal: combineSignal(options.signal, 10_000),
+      headers: { Accept: 'application/json' },
+    });
+    if (!res.ok) {
+      errors.push(`Open-Meteo HTTP ${res.status}`);
+    } else {
+      const data = (await res.json()) as {
+        results?: Array<{
+          name?: string;
+          country?: string;
+          latitude: number;
+          longitude: number;
+          population?: number;
+        }>;
+      };
+      const sorted = [...(data.results ?? [])].sort(
+        (a, b) => (b.population ?? 0) - (a.population ?? 0),
+      );
+      const best = sorted[0];
+      if (best && Number.isFinite(best.latitude) && Number.isFinite(best.longitude)) {
+        const result: CityBounds = {
+          ...boundsFromPoint(best.latitude, best.longitude),
+          displayName: [best.name || trimmed, best.country].filter(Boolean).join(', '),
+          provider: 'open-meteo',
+        };
+        CITY_BOUNDS_CACHE.set(cacheKey, { bounds: result, expiresAt: Date.now() + CITY_CACHE_TTL_MS });
+        return result;
+      }
+      errors.push('Open-Meteo: город не найден');
+    }
+  } catch (err) {
+    if (options.signal?.aborted) throw err;
+    errors.push(`Open-Meteo: ${err instanceof Error ? err.message : String(err)}`);
+  }
+
+  throw new Error(
+    `Не удалось определить координаты города "${trimmed}". ${errors.join(' | ')}. Проверьте интернет/VPN или попробуйте латинское название (например, Minsk).`,
+  );
+}
+
+export function clearCityBoundsCache(): void {
+  CITY_BOUNDS_CACHE.clear();
+  lastNominatimRequestAt = 0;
 }
 
 export async function collectFromOverpassOsm(
@@ -387,6 +579,9 @@ export async function runHeadlessCollectorJob(
       });
 
       results.push({ jobId, category, commit });
+      if (input.engine === 'overpass_osm' && categories.length > 1) {
+        await new Promise((r) => setTimeout(r, 400));
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Headless collection failed';
       const finishedAt = new Date().toISOString();

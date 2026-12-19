@@ -1284,7 +1284,7 @@ test('startServer exposes /api/search/sources, /api/settings auto-AI flags, /api
   closeDb();
 
   const { startServer } = await import('../../server');
-  const handle = await startServer({ port: 0, host: '127.0.0.1' });
+  const handle = await startServer({ port: 0, host: '127.0.0.1', skipVite: true });
   const baseUrl = `http://127.0.0.1:${handle.port}`;
   try {
     const srcRes = await fetch(`${baseUrl}/api/search/sources`);

@@ -125,6 +125,7 @@ function buildSettingsSnapshot(db: ReturnType<typeof getDb>) {
 export interface StartServerOptions {
   port?: number;
   host?: string;
+  skipVite?: boolean;
 }
 
 export interface StartedServerHandle {
@@ -1882,18 +1883,22 @@ export async function startServer(
   const isProd =
     process.env.NODE_ENV === 'production' && fs.existsSync(path.join(distPath, 'index.html'));
 
-  if (isProd) {
-    app.use(express.static(distPath));
-    app.get('*', (_req, res) => {
-      res.sendFile(path.join(distPath, 'index.html'));
-    });
-  } else {
-    const { createServer: createViteServer } = await import('vite');
-    const vite = await createViteServer({
-      server: { middlewareMode: true },
-      appType: 'spa',
-    });
-    app.use(vite.middlewares);
+  let viteServer: { close: () => Promise<void> } | null = null;
+  if (!options.skipVite) {
+    if (isProd) {
+      app.use(express.static(distPath));
+      app.get('*', (_req, res) => {
+        res.sendFile(path.join(distPath, 'index.html'));
+      });
+    } else {
+      const { createServer: createViteServer } = await import('vite');
+      const vite = await createViteServer({
+        server: { middlewareMode: true },
+        appType: 'spa',
+      });
+      viteServer = vite;
+      app.use(vite.middlewares);
+    }
   }
 
   const targetPort = options.port ?? (Number(process.env.PORT) || 3000);
@@ -1914,6 +1919,13 @@ export async function startServer(
     engine.shutdown();
     stopScheduler();
     stopWorker();
+    if (viteServer) {
+      const toClose = viteServer;
+      viteServer = null;
+      void toClose.close().catch(() => {
+        // ignore close error during shutdown
+      });
+    }
     try {
       httpServer.closeAllConnections?.();
     } catch {

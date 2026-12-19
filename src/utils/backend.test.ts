@@ -188,9 +188,36 @@ import {
 import { importGeoLeadScraperRecords } from '../../server/importer';
 import { setSetting } from '../../server/queries';
 
-test('exportBusinessesToCsv and computeDonutSegments format real records without mocks', () => {
-  const csv = exportBusinessesToCsv([]);
-  assert.ok(csv.startsWith('ID,Company Name,Category'));
+test('exportBusinessesToCsv and computeDonutSegments format real records without mocks and neutralize CSV formulas', () => {
+  const emptyCsv = exportBusinessesToCsv([]);
+  assert.ok(emptyCsv.startsWith('\uFEFFID,Company Name,Category'));
+
+  const csv = exportBusinessesToCsv([
+    {
+      id: 1,
+      name: '=cmd|"/C calc"!A0',
+      category: '@SUM(A1:A2)',
+      city: 'Гомель',
+      address: 'ул. Советская 1',
+      phone: '+375291112233',
+      email: 'info@example.by',
+      website: 'https://example.by',
+      website_status: 'verified_ok',
+      activity_status: 'active',
+      rating: 4.8,
+      reviews_count: 10,
+      source: 'Test',
+      source_date: '2026-01-01',
+      audit_score: 90,
+      lead_score: 70,
+      created_at: '2026-01-01T00:00:00.000Z',
+      updated_at: '2026-01-01T00:00:00.000Z',
+    },
+  ]);
+  assert.ok(csv.startsWith('\uFEFF'));
+  assert.ok(csv.includes('"\'=cmd|""/C calc""!A0"'));
+  assert.ok(csv.includes("'@SUM(A1:A2)"));
+  assert.ok(csv.includes("'+375291112233"));
 
   const emptySegments = computeDonutSegments(
     [
@@ -870,5 +897,459 @@ test(
   }),
 );
 
+import { mergeAndImportLeads } from '../../server/leadEngine/deduplicator';
+import { parseChatArchiveContent } from '../../server/leadEngine/adapters/chatImportAdapter';
+import { getRuntimeDiagnostics } from '../../server/leadEngine/runtimeDiagnostics';
+import { MultiSourceEngine } from '../../server/leadEngine/queueManager';
+import { isVerifiedWebsiteCardSource } from '../../server/importer';
+import { sendWebhookEvent } from '../../server/worker';
+import type { LeadRecord } from '../../server/leadEngine/types';
 
+test(
+  'deduplicator preserves existing field provenance, syncs missing fields in-memory, and keeps non-verified sources as not_verified',
+  withTempDb((db) => {
+    const now = new Date().toISOString();
+    const first: LeadRecord = {
+      source: 'openstreetmap',
+      source_record_id: 'osm-node-1',
+      source_url: 'https://www.openstreetmap.org/node/1',
+      name: 'Studio Sever',
+      business_type: 'Салоны красоты',
+      description: null,
+      country: 'BY',
+      city: 'Гомель',
+      address: 'ул. Советская 10',
+      latitude: 52.43,
+      longitude: 30.97,
+      phone: '+375291112233',
+      email: null,
+      website: null,
+      social_links: [],
+      rating: null,
+      review_count: null,
+      opening_hours: '09:00-20:00',
+      seller_type: 'Business Listing',
+      listing_type: 'organization',
+      discovered_at: now,
+      last_seen_at: now,
+      verification_status: 'not_verified',
+      field_provenance: {
+        name: 'openstreetmap',
+        phone: 'openstreetmap',
+      },
+    };
+    const res1 = mergeAndImportLeads(db, null, [first]);
+    assert.equal(res1.imported, 1);
 
+    const row1 = db.prepare('SELECT website_status, field_provenance_json FROM businesses WHERE id = ?').get(res1.touchedBusinessIds[0]) as {
+      website_status: string;
+      field_provenance_json: string;
+    };
+    assert.equal(row1.website_status, 'not_verified');
+
+    const second: LeadRecord = {
+      source: 'google_maps',
+      source_record_id: 'gmap-1',
+      source_url: 'https://maps.google.com/?cid=1',
+      name: 'Studio Sever',
+      business_type: 'Салоны красоты',
+      description: 'Beauty salon',
+      country: 'BY',
+      city: 'Гомель',
+      address: 'ул. Советская 10',
+      latitude: 52.43,
+      longitude: 30.97,
+      phone: '+375291112233',
+      email: 'hello@sever.by',
+      website: null,
+      social_links: [],
+      rating: 4.9,
+      review_count: 64,
+      opening_hours: '09:00-21:00',
+      seller_type: 'Business Listing',
+      listing_type: 'organization',
+      discovered_at: now,
+      last_seen_at: now,
+      verification_status: 'verified',
+      field_provenance: {
+        name: 'google_maps',
+        phone: 'google_maps',
+        email: 'google_maps',
+      },
+    };
+    const third: LeadRecord = {
+      ...second,
+      source: 'vk',
+      source_record_id: 'vk-1',
+      rating: 3.1,
+      review_count: 5,
+      email: 'other@vk.example',
+      field_provenance: { email: 'vk' },
+    };
+    const res2 = mergeAndImportLeads(db, null, [second, third]);
+    assert.equal(res2.imported, 0);
+    assert.equal(res2.duplicates, 2);
+
+    const merged = db.prepare('SELECT phone, email, rating, reviews_count, field_provenance_json FROM businesses WHERE id = ?').get(res1.touchedBusinessIds[0]) as {
+      phone: string;
+      email: string;
+      rating: number;
+      reviews_count: number;
+      field_provenance_json: string;
+    };
+    const prov = JSON.parse(merged.field_provenance_json) as Record<string, string>;
+    assert.equal(prov.phone, 'openstreetmap');
+    assert.equal(prov.email, 'google_maps');
+    assert.equal(merged.email, 'hello@sever.by');
+    assert.equal(merged.rating, 4.9);
+    assert.equal(merged.reviews_count, 64);
+  }),
+);
+
+test(
+  'importer strips UTF-8 BOM, detects semicolon CSV delimiter, and treats missing website according to source reliability',
+  withTempDb((db) => {
+    assert.equal(isVerifiedWebsiteCardSource('google_maps'), true);
+    assert.equal(isVerifiedWebsiteCardSource('GeoLeadScraper (2GIS)'), true);
+    assert.equal(isVerifiedWebsiteCardSource('yandex_maps'), true);
+    assert.equal(isVerifiedWebsiteCardSource('overpass_osm'), false);
+    assert.equal(isVerifiedWebsiteCardSource('serper_maps'), false);
+    assert.equal(isVerifiedWebsiteCardSource('foursquare'), false);
+
+    const ruCsv = '\uFEFFНазвание;Категория;Город;Адрес;Телефон;Сайт\nСалон Ромашка;Салоны красоты;Гомель;ул. Ленина 5;+375291234567;\n';
+    const b64 = Buffer.from(ruCsv, 'utf-8').toString('base64');
+    const preview = buildImportPreview(db, 'ru_leads.csv', b64, undefined, 'Manual CSV');
+    assert.equal(preview.stats.detected, 1);
+    assert.equal(preview.stats.valid, 1);
+    assert.equal(preview.rows[0].normalized.name, 'Салон Ромашка');
+    assert.equal(preview.rows[0].normalized.city, 'Гомель');
+    assert.equal(preview.rows[0].normalized.website_status, 'not_verified');
+
+    const osmRes = importGeoLeadScraperRecords(
+      db,
+      [{ title: 'OSM Coffee', categories: 'Кафе', municipality: 'Минск', website: '' }],
+      { source: 'overpass_osm', city: 'Минск', category: 'Кафе' },
+    );
+    assert.equal(osmRes.imported, 1);
+    const osmRow = queryBusinesses(db, { search: 'OSM Coffee' })[0];
+    assert.equal(osmRow.website_status, 'not_verified');
+
+    const gmapRes = importGeoLeadScraperRecords(
+      db,
+      [{ title: 'GMaps Coffee', categories: 'Кафе', municipality: 'Минск', website: '' }],
+      { source: 'GeoLeadScraper (Google Maps)', city: 'Минск', category: 'Кафе' },
+    );
+    assert.equal(gmapRes.imported, 1);
+    const gmapRow = queryBusinesses(db, { search: 'GMaps Coffee' })[0];
+    assert.equal(gmapRow.website_status, 'confirmed_absent');
+  }),
+);
+
+test(
+  'new multi-source secret keys persist encrypted and appear in runtime diagnostics',
+  withTempDb(async (db) => {
+    const tmpKeyDir = fs.mkdtempSync(path.join(os.tmpdir(), 'buildly-ms-keys-'));
+    const prevKeyPath = process.env.BUILDLY_MASTER_KEY_PATH;
+    process.env.BUILDLY_MASTER_KEY_PATH = path.join(tmpKeyDir, '.master.key');
+    try {
+      setEncryptedSecret(db, 'GOOGLE_PLACES_API_KEY', 'AIzaSyTestPlacesKey1234567890abcd');
+      setEncryptedSecret(db, 'TWOGIS_API_KEY', 'twogis_test_key_1234567890');
+      setEncryptedSecret(db, 'YANDEX_MAPS_API_KEY', 'yandex_test_key_1234567890');
+      setEncryptedSecret(db, 'AVITO_CLIENT_ID', 'avito_client_id_123456');
+      setEncryptedSecret(db, 'AVITO_CLIENT_SECRET', 'avito_client_secret_123456');
+      setEncryptedSecret(db, 'VK_ACCESS_TOKEN', 'vk1_test_access_token_1234567890');
+
+      const diag = await getRuntimeDiagnostics(db, true);
+      assert.equal(diag.secretsStatus.googlePlacesConfigured, true);
+      assert.equal(diag.secretsStatus.twoGisApiConfigured, true);
+      assert.equal(diag.secretsStatus.yandexMapsApiConfigured, true);
+      assert.equal(diag.secretsStatus.avitoApiConfigured, true);
+      assert.equal(diag.secretsStatus.vkTokenConfigured, true);
+    } finally {
+      if (prevKeyPath === undefined) delete process.env.BUILDLY_MASTER_KEY_PATH;
+      else process.env.BUILDLY_MASTER_KEY_PATH = prevKeyPath;
+      fs.rmSync(tmpKeyDir, { recursive: true, force: true });
+    }
+  }),
+);
+
+test('chatImportAdapter parses Telegram JSON and WhatsApp TXT (narrow NBSP AM/PM) without extracting dates as phones', () => {
+  const waText = [
+    '12/05/2026, 9:41\u202fAM - Barber Pro: Привет! Наш телефон +375 29 555-44-33 и сайт https://barberpro.by',
+    '2026-05-12 10:15 - AutoFix: Связаться: autofix@example.by',
+  ].join('\n');
+  const wa = parseChatArchiveContent('whatsapp_chat.txt', waText, 'whatsapp', 'Гомель', 'Услуги');
+  assert.equal(wa.platform, 'whatsapp');
+  assert.ok(wa.totalMessages >= 1);
+  const barber = wa.leads.find((l) => l.name.includes('Barber Pro'));
+  assert.ok(barber);
+  assert.equal(barber.phone, '+375 29 555-44-33');
+  assert.equal(barber.website, 'https://barberpro.by');
+
+  const tgJson = JSON.stringify({
+    name: 'Local Services',
+    messages: [
+      { id: 1, type: 'message', date: '2026-05-10T12:00:00', from: 'CleanHouse Minsk', text: 'Уборка квартир, 2026-05-10 12:00:00 info@cleanhouse.by' },
+    ],
+  });
+  const tg = parseChatArchiveContent('result.json', tgJson, 'telegram', 'Минск', 'Клининг');
+  assert.equal(tg.platform, 'telegram');
+  assert.equal(tg.leads.length, 1);
+  assert.equal(tg.leads[0].phone, null);
+  assert.equal(tg.leads[0].email, 'info@cleanhouse.by');
+});
+
+test('evaluateHtmlAudit caps bare HTTPS page without conversion elements at 85/100', () => {
+  const bare = evaluateHtmlAudit(
+    'https://example.com',
+    200,
+    300,
+    '<html><head><title>Bare</title><meta name="description" content="desc"><meta name="viewport" content="width=device-width"></head><body><h1>Hello</h1></body></html>',
+    60,
+  );
+  assert.equal(bare.auditScore, 85);
+  assert.equal(bare.hasContactForm, false);
+  assert.equal(bare.hasMessengers, false);
+  assert.equal(bare.hasOnlineBooking, false);
+});
+
+test(
+  'worker blocks webhook redirects and keeps auto_ai_on_import disabled by default',
+  withTempDb(async (db) => {
+    const tmpKeyDir = fs.mkdtempSync(path.join(os.tmpdir(), 'buildly-worker-sec-'));
+    const prevKeyPath = process.env.BUILDLY_MASTER_KEY_PATH;
+    process.env.BUILDLY_MASTER_KEY_PATH = path.join(tmpKeyDir, '.master.key');
+    try {
+      setEncryptedSecret(db, 'OUTBOUND_WEBHOOK_URL', 'http://127.0.0.1:9999/hook');
+      await assert.rejects(
+        () => sendWebhookEvent(db, 'test', { ok: true }),
+        /Private or loopback/,
+      );
+
+      const now = new Date().toISOString();
+      const bizRes = db
+        .prepare(`
+          INSERT INTO businesses (
+            name, category, city, address, phone, email, website_status, activity_status,
+            rating, reviews_count, source, source_date, created_at, updated_at
+          ) VALUES ('NoAutoAi Barber', 'Барбершопы', 'Гомель', 'ул. Советская 1', '+375291234567', 'a@b.by', 'confirmed_absent', 'active', 4.9, 100, 'Test', ?, ?, ?)
+        `)
+        .run(now, now, now);
+      const bizId = Number(bizRes.lastInsertRowid);
+      setEncryptedSecret(db, 'GROQ_API_KEY', 'gsk_auto_cap_test_1234567890');
+
+      const taskId = enqueueTask(db, 'auto_pipeline_on_new_business', bizId);
+      const done = await processSingleQueuedTask(db, taskId);
+      assert.equal(done.status, 'completed');
+
+      const aiTasks = db
+        .prepare("SELECT COUNT(*) AS cnt FROM task_queue WHERE task_type = 'ai_analyze' AND business_id = ?")
+        .get(bizId) as { cnt: number };
+      assert.equal(aiTasks.cnt, 0);
+    } finally {
+      if (prevKeyPath === undefined) delete process.env.BUILDLY_MASTER_KEY_PATH;
+      else process.env.BUILDLY_MASTER_KEY_PATH = prevKeyPath;
+      fs.rmSync(tmpKeyDir, { recursive: true, force: true });
+    }
+  }),
+);
+
+test(
+  'MultiSourceEngine updateLeadScores recalculates scores without invoking AI analysis when runAiAnalysis=false',
+  withTempDb(async (db) => {
+    const engine = new MultiSourceEngine(db);
+    await engine.initialize();
+    try {
+      const now = new Date().toISOString();
+      const testAdapter = {
+        sourceId: 'openstreetmap' as const,
+        displayName: 'OSM Test Stub',
+        license: 'ODbL',
+        supportsProgress: false,
+        supportsCancel: true,
+        async initialize() {},
+        async checkAvailability() {
+          return {
+            source: 'openstreetmap' as const,
+            name: 'OSM Test Stub',
+            status: 'connected' as const,
+            mode: 'test',
+            license: 'ODbL',
+            supportsProgress: false,
+            supportsCancel: true,
+            detail: 'test',
+            limitations: [],
+          };
+        },
+        async startSearch(): Promise<LeadRecord[]> {
+          return [
+            {
+              source: 'openstreetmap',
+              source_record_id: 'osm-score-only-1',
+              source_url: 'https://www.openstreetmap.org/node/999',
+              name: 'ScoreOnly Studio',
+              business_type: 'Салоны красоты',
+              description: null,
+              country: 'BY',
+              city: 'Гомель',
+              address: 'ул. Победы 1',
+              latitude: 52.43,
+              longitude: 30.97,
+              phone: '+375291111111',
+              email: null,
+              website: null,
+              social_links: [],
+              rating: 4.7,
+              review_count: 30,
+              opening_hours: '09:00-20:00',
+              seller_type: 'Business Listing',
+              listing_type: 'organization',
+              discovered_at: now,
+              last_seen_at: now,
+              verification_status: 'not_verified',
+              field_provenance: { name: 'openstreetmap', phone: 'openstreetmap' },
+            },
+          ];
+        },
+        getProgress() {
+          return null;
+        },
+        getResults() {
+          return [];
+        },
+        async cancelSearch() {
+          return true;
+        },
+        getErrors() {
+          return [];
+        },
+      };
+
+      const adaptersMap = (engine as unknown as { adapters: Map<string, unknown> }).adapters;
+      adaptersMap.set('openstreetmap', testAdapter);
+
+      const { batchId } = engine.createBatch({
+        countries: ['BY'],
+        cities: ['Гомель'],
+        categories: ['Салоны красоты'],
+        sources: ['openstreetmap'],
+        perSourceLimit: 5,
+        maxConcurrency: 1,
+        options: {
+          enrichMissingContacts: false,
+          runWebsiteAudit: false,
+          runAiAnalysis: false,
+          updateLeadScores: true,
+        },
+      });
+
+      let jobRow: { status: string; post_process_summary: string | null; imported_count: number } | undefined;
+      for (let i = 0; i < 40; i++) {
+        await new Promise((r) => setTimeout(r, 150));
+        jobRow = db
+          .prepare('SELECT status, post_process_summary, imported_count FROM source_jobs WHERE batch_id = ? LIMIT 1')
+          .get(batchId) as typeof jobRow;
+        if (jobRow && ['completed', 'partially_completed', 'failed', 'cancelled'].includes(jobRow.status)) {
+          break;
+        }
+      }
+      assert.equal(jobRow?.status, 'completed');
+      assert.equal(jobRow?.imported_count, 1);
+      assert.ok(jobRow?.post_process_summary?.includes('Scored: 1'));
+      assert.ok(!jobRow?.post_process_summary?.includes('AI:'));
+
+      const row = db
+        .prepare('SELECT id, lead_score FROM businesses WHERE name = ?')
+        .get('ScoreOnly Studio') as { id: number; lead_score: number | null };
+      assert.ok(typeof row.lead_score === 'number' && row.lead_score > 0);
+
+      const aiCount = (
+        db.prepare('SELECT COUNT(*) AS cnt FROM ai_analyses WHERE business_id = ?').get(row.id) as { cnt: number }
+      ).cnt;
+      assert.equal(aiCount, 0);
+    } finally {
+      engine.shutdown();
+    }
+  }),
+);
+
+test('startServer exposes /api/search/sources, /api/settings auto-AI flags, /api/search/batches, /api/import/chat-archive, and exporters', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'leadhunter-srv-'));
+  const prevDbPath = process.env.BUILDLY_DB_PATH;
+  const prevEmbedded = process.env.LEADHUNTER_EMBEDDED;
+  const prevEnv = process.env.NODE_ENV;
+  process.env.BUILDLY_DB_PATH = path.join(tmpDir, 'srv.db');
+  process.env.LEADHUNTER_EMBEDDED = '1';
+  process.env.NODE_ENV = 'production';
+  closeDb();
+
+  const { startServer } = await import('../../server');
+  const handle = await startServer({ port: 0, host: '127.0.0.1' });
+  const baseUrl = `http://127.0.0.1:${handle.port}`;
+  try {
+    const srcRes = await fetch(`${baseUrl}/api/search/sources`);
+    assert.equal(srcRes.status, 200);
+    const srcJson = (await srcRes.json()) as { sources: Array<{ source: string }> };
+    assert.equal(srcJson.sources.length, 7);
+
+    const setRes = await fetch(`${baseUrl}/api/settings`);
+    assert.equal(setRes.status, 200);
+    const setJson = (await setRes.json()) as { autoAiOnImport: boolean; maxAutoAiPerDay: number };
+    assert.equal(setJson.autoAiOnImport, false);
+    assert.equal(setJson.maxAutoAiPerDay, 15);
+
+    const badBatch = await fetch(`${baseUrl}/api/search/batches`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ cities: [], categories: [], sources: [] }),
+    });
+    assert.equal(badBatch.status, 400);
+
+    const listBatches = await fetch(`${baseUrl}/api/search/batches`);
+    assert.equal(listBatches.status, 200);
+
+    const chatPayload = {
+      filename: 'result.json',
+      platform: 'telegram',
+      city: 'Гомель',
+      category: 'Услуги',
+      content: JSON.stringify({
+        messages: [
+          { id: 1, type: 'message', from: 'FixMaster', text: 'Ремонт +375297778899' },
+        ],
+      }),
+    };
+    const chatRes1 = await fetch(`${baseUrl}/api/import/chat-archive`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(chatPayload),
+    });
+    assert.equal(chatRes1.status, 201);
+    const chatJson1 = (await chatRes1.json()) as { summary: { imported: number; duplicates: number } };
+    assert.equal(chatJson1.summary.imported, 1);
+
+    const chatRes2 = await fetch(`${baseUrl}/api/import/chat-archive`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(chatPayload),
+    });
+    assert.equal(chatRes2.status, 201);
+    const chatJson2 = (await chatRes2.json()) as { summary: { imported: number; duplicates: number } };
+    assert.equal(chatJson2.summary.imported, 0);
+    assert.equal(chatJson2.summary.duplicates, 1);
+
+    const xlsxRes = await fetch(`${baseUrl}/api/export/xlsx`);
+    assert.equal(xlsxRes.status, 200);
+    const pdfRes = await fetch(`${baseUrl}/api/export/pdf`);
+    assert.equal(pdfRes.status, 200);
+  } finally {
+    handle.shutdown();
+    if (prevDbPath === undefined) delete process.env.BUILDLY_DB_PATH;
+    else process.env.BUILDLY_DB_PATH = prevDbPath;
+    if (prevEmbedded === undefined) delete process.env.LEADHUNTER_EMBEDDED;
+    else process.env.LEADHUNTER_EMBEDDED = prevEmbedded;
+    if (prevEnv === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = prevEnv;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

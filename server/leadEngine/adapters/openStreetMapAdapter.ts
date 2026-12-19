@@ -361,7 +361,7 @@ export class OpenStreetMapAdapter extends BaseSourceAdapter {
     nomCityUrl.searchParams.set('addressdetails', '1');
 
     const nomRes = await fetch(nomCityUrl, {
-      signal,
+      signal: AbortSignal.any([signal, AbortSignal.timeout(12_000)]),
       headers: { 'User-Agent': USER_AGENT, Accept: 'application/json', 'Accept-Language': 'ru,en' },
     });
     if (!nomRes.ok) {
@@ -406,7 +406,7 @@ export class OpenStreetMapAdapter extends BaseSourceAdapter {
 
     for (const qText of nomQueries) {
       if (collected.length >= targetLimit) break;
-      await delay(950, signal);
+      await delay(1050, signal);
       const url = new URL('https://nominatim.openstreetmap.org/search');
       url.searchParams.set('q', viewbox ? qText : `${qText} ${locationQuery}`.trim());
       if (viewbox) {
@@ -422,10 +422,13 @@ export class OpenStreetMapAdapter extends BaseSourceAdapter {
       try {
         ctx.onLog(`Nominatim: запрос "${qText}" в ${ctx.city}...`);
         const res = await fetch(url, {
-          signal,
+          signal: AbortSignal.any([signal, AbortSignal.timeout(12_000)]),
           headers: { 'User-Agent': USER_AGENT, Accept: 'application/json', 'Accept-Language': 'ru,en' },
         });
-        if (!res.ok) continue;
+        if (!res.ok) {
+          ctx.onLog(`Nominatim HTTP ${res.status} (${qText})`);
+          continue;
+        }
         const items = (await res.json()) as NominatimItem[];
         for (const item of items) {
           pushLead(this.mapNominatimItem(item, ctx, now));
@@ -465,10 +468,18 @@ export class OpenStreetMapAdapter extends BaseSourceAdapter {
           });
 
           const text = await res.text();
-          if (!res.ok || !text.trim().startsWith('{')) continue;
+          if (!res.ok || !text.trim().startsWith('{')) {
+            ctx.onLog(`Overpass (${host}): HTTP ${res.status} или не-JSON ответ, пробуем следующее зеркало`);
+            continue;
+          }
 
           const payload = JSON.parse(text) as { elements?: OverpassElement[] };
-          for (const el of payload.elements ?? []) {
+          const elements = payload.elements ?? [];
+          if (elements.length === 0) {
+            ctx.onLog(`Overpass (${host}): 0 объектов, пробуем следующее зеркало`);
+            continue;
+          }
+          for (const el of elements) {
             if (collected.length >= targetLimit) break;
             const tags = el.tags ?? {};
             const name = (tags.name || tags['name:ru'] || tags['name:en'] || '').trim();
@@ -533,6 +544,8 @@ export class OpenStreetMapAdapter extends BaseSourceAdapter {
           break;
         } catch (err) {
           if (signal.aborted) throw err;
+          const host = new URL(endpoint).hostname;
+          ctx.onLog(`Overpass (${host}) error: ${err instanceof Error ? err.message : 'failed'}`);
         }
       }
     }
@@ -547,7 +560,10 @@ export class OpenStreetMapAdapter extends BaseSourceAdapter {
           photonUrl.searchParams.set('lat', String(centerLat));
           photonUrl.searchParams.set('lon', String(centerLon));
         }
-        const pRes = await fetch(photonUrl, { signal, headers: { 'User-Agent': USER_AGENT } });
+        const pRes = await fetch(photonUrl, {
+          signal: AbortSignal.any([signal, AbortSignal.timeout(10_000)]),
+          headers: { 'User-Agent': USER_AGENT },
+        });
         if (pRes.ok) {
           const pData = (await pRes.json()) as { features?: PhotonFeature[] };
           for (const f of pData.features ?? []) {
@@ -591,6 +607,7 @@ export class OpenStreetMapAdapter extends BaseSourceAdapter {
         }
       } catch (err) {
         if (signal.aborted) throw err;
+        ctx.onLog(`Photon fallback error: ${err instanceof Error ? err.message : 'failed'}`);
       }
     }
 

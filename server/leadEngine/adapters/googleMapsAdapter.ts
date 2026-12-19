@@ -2,6 +2,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { getGeoLeadScraperBackendUrl, resolveMcpServerPath } from '../../geoleadscraper.ts';
+import { getSecret } from '../../secrets.ts';
 import { getRuntimeDiagnostics } from '../runtimeDiagnostics.ts';
 import type { AdapterAvailability, AdapterSearchContext, LeadRecord } from '../types.ts';
 import { BaseSourceAdapter } from './baseAdapter.ts';
@@ -36,7 +37,7 @@ export class GoogleMapsAdapter extends BaseSourceAdapter {
   }
 
   private getPlacesApiKey(): string {
-    return process.env.GOOGLE_PLACES_API_KEY?.trim() ?? '';
+    return getSecret(this.db, 'GOOGLE_PLACES_API_KEY') ?? '';
   }
 
   async checkAvailability(): Promise<AdapterAvailability> {
@@ -141,7 +142,7 @@ export class GoogleMapsAdapter extends BaseSourceAdapter {
 
       const res = await fetch('https://places.googleapis.com/v1/places:searchText', {
         method: 'POST',
-        signal,
+        signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)]),
         headers: {
           'Content-Type': 'application/json',
           'X-Goog-Api-Key': apiKey,

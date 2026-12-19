@@ -9,6 +9,7 @@
  *   or personal user profiles; only searches public business communities.
  */
 import type { DatabaseSync } from 'node:sqlite';
+import { getSecret } from '../../secrets.ts';
 import type { AdapterAvailability, AdapterSearchContext, LeadRecord } from '../types.ts';
 import { BaseSourceAdapter } from './baseAdapter.ts';
 
@@ -70,7 +71,7 @@ export class VKAdapter extends BaseSourceAdapter {
   }
 
   private getToken(): string {
-    return process.env.VK_ACCESS_TOKEN?.trim() ?? '';
+    return getSecret(this.db, 'VK_ACCESS_TOKEN') ?? '';
   }
 
   async checkAvailability(): Promise<AdapterAvailability> {
@@ -116,14 +117,20 @@ export class VKAdapter extends BaseSourceAdapter {
     token: string,
     signal: AbortSignal,
   ): Promise<T> {
-    const url = new URL(`https://api.vk.com/method/${method}`);
-    url.searchParams.set('v', '5.199');
-    url.searchParams.set('access_token', token);
+    const url = `https://api.vk.com/method/${method}`;
+    const body = new URLSearchParams();
+    body.set('v', '5.199');
+    body.set('access_token', token);
     for (const [k, v] of Object.entries(params)) {
-      url.searchParams.set(k, String(v));
+      body.set(k, String(v));
     }
 
-    const res = await fetch(url, { signal });
+    const res = await fetch(url, {
+      method: 'POST',
+      signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)]),
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' },
+      body: body.toString(),
+    });
     if (!res.ok) {
       throw new Error(`VK API HTTP ${res.status} on ${method}`);
     }

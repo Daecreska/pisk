@@ -1,7 +1,8 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { AiServiceError, getProviderAvailability, runRealAiAnalysis, type AiProvider } from '../aiAnalyzer.ts';
-import { runRealWebsiteAudit, validatePublicHttpUrl } from '../auditor.ts';
+import { fetchWithSsrfRedirectGuard, runRealWebsiteAudit, validatePublicHttpUrl } from '../auditor.ts';
 import { getSetting } from '../queries.ts';
+import { recalculateBusinessScore } from '../scoring.ts';
 import { AvitoAdapter } from './adapters/avitoAdapter.ts';
 import { buildUnifiedQuery, terminateAllWorkerProcesses } from './adapters/baseAdapter.ts';
 import { ChatImportAdapter } from './adapters/chatImportAdapter.ts';
@@ -468,7 +469,7 @@ export class MultiSourceEngine {
         collected = collected.slice(0, remaining);
       }
 
-      // Optional Contact Enrichment from company's own public website (within SSRF guard)
+      // Optional Contact Enrichment from company's own public website (within SSRF redirect guard)
       const summaryParts: string[] = [];
       if (options.enrichMissingContacts && collected.length > 0 && !ctrl.signal.aborted) {
         let enriched = 0;
@@ -476,13 +477,14 @@ export class MultiSourceEngine {
           if (ctrl.signal.aborted) break;
           if (!lead.website || (lead.email && lead.phone)) continue;
           try {
-            const safeUrl = await validatePublicHttpUrl(lead.website);
-            const resp = await fetch(safeUrl.toString(), {
-              signal: AbortSignal.timeout(4500),
+            const { response: resp } = await fetchWithSsrfRedirectGuard(lead.website, {
+              timeoutMs: 4500,
+              maxRedirects: 4,
               headers: { 'User-Agent': 'LeadHunterEnricher/1.0' },
             });
             if (!resp.ok) continue;
-            const html = await resp.text();
+            const rawHtml = await resp.text();
+            const html = rawHtml.slice(0, 512 * 1024);
             if (!lead.email) {
               const mailMatch = html.match(/mailto:([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})/i);
               if (mailMatch) {
@@ -500,7 +502,7 @@ export class MultiSourceEngine {
               }
             }
           } catch {
-            // Skip unreachable or private sites silently
+            // Skip unreachable or private sites safely
           }
         }
         if (enriched > 0) summaryParts.push(`Contacts enriched: ${enriched}`);
@@ -551,7 +553,21 @@ export class MultiSourceEngine {
           summaryParts.push(`Audited: ${audited}`);
         }
 
-        if (options.runAiAnalysis || options.updateLeadScores) {
+        if (options.updateLeadScores) {
+          let scored = 0;
+          for (const bizId of targetBizIds) {
+            if (ctrl.signal.aborted) break;
+            try {
+              recalculateBusinessScore(this.db, bizId);
+              scored++;
+            } catch (scoreErr) {
+              warnings.push(scoreErr instanceof Error ? scoreErr.message : 'Score update error');
+            }
+          }
+          summaryParts.push(`Scored: ${scored}`);
+        }
+
+        if (options.runAiAnalysis) {
           const provider = getSetting(this.db, 'ai_provider', 'auto') as AiProvider;
           const avail = getProviderAvailability(this.db);
           const configured =

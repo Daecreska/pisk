@@ -334,10 +334,8 @@ export function mergeAndImportLeads(
       if (matchedId) {
         duplicates++;
         const existing = byId.get(matchedId)!;
-        const mergedProv: Record<string, string> = {
-          ...(parseJsonObj(existing.field_provenance_json)),
-          ...lead.field_provenance,
-        };
+        const existingProv = parseJsonObj(existing.field_provenance_json);
+        const mergedProv: Record<string, string> = { ...existingProv };
 
         const pickField = <T>(
           fieldName: string,
@@ -449,10 +447,19 @@ export function mergeAndImportLeads(
           phone: nextPhone,
           email: nextEmail,
           website: nextWebsite,
+          website_status: nextWebsiteStatus,
+          activity_status: nextActivity,
+          rating: nextRating,
+          reviews_count: nextReviews,
           opening_hours: nextHours,
           latitude: nextLat,
           longitude: nextLng,
           socials: nextSocials,
+          maps_url: nextMapsUrl,
+          seller_type: nextSellerType,
+          listing_type: nextListingType,
+          last_seen_at: lead.last_seen_at || now,
+          verification_status: nextVerification,
           field_provenance_json: JSON.stringify(mergedProv),
         });
         if (dom && !domainIndex.has(dom)) domainIndex.set(dom, matchedId);

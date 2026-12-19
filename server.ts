@@ -34,6 +34,10 @@ import {
 } from './server/geoleadscraper.ts';
 import { buildImportPreview, commitImportToSqlite, type CanonicalField } from './server/importer.ts';
 import { runHeadlessCollectorJob, type SearchEngine } from './server/leadCollectors.ts';
+import { parseChatArchiveContent, type ChatPlatform } from './server/leadEngine/adapters/chatImportAdapter.ts';
+import { mergeAndImportLeads } from './server/leadEngine/deduplicator.ts';
+import { MultiSourceEngine } from './server/leadEngine/queueManager.ts';
+import type { BatchOptions, SourceId } from './server/leadEngine/types.ts';
 import {
   getDashboardData,
   getSetting,
@@ -108,6 +112,8 @@ function buildSettingsSnapshot(db: ReturnType<typeof getDb>) {
     minAutoAiScore: Number(getSetting(db, 'min_auto_ai_score', '65')) || 65,
     aiRpmDelayMs: Number(getSetting(db, 'ai_rpm_delay_ms', '3500')) || 3500,
     autoPipelineOnImport: getSetting(db, 'auto_pipeline_on_import', '1') === '1',
+    autoAiOnImport: getSetting(db, 'auto_ai_on_import', '0') === '1',
+    maxAutoAiPerDay: Math.max(0, Number(getSetting(db, 'max_auto_ai_per_day', '15')) || 0),
     workerEnabled: isWorkerEnabled(db),
     scoringWeights: getScoringWeights(db),
     geoleadscraperBackendUrl: getGeoLeadScraperBackendUrl(db),
@@ -135,6 +141,8 @@ export async function startServer(
   app.use(express.json({ limit: '15mb' }));
 
   const db = getDb();
+  const engine = new MultiSourceEngine(db);
+  await engine.initialize();
   startWorker(db);
   startScheduler(db);
 
@@ -1205,6 +1213,162 @@ export async function startServer(
     }
   });
 
+  // Multi-Source Lead Engine routes
+  app.get('/api/search/sources', async (req, res) => {
+    try {
+      const refresh = req.query.refresh === '1' || req.query.refresh === 'true';
+      const data = await engine.getAllSourcesStatus(refresh);
+      res.json(data);
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to inspect search sources' });
+    }
+  });
+
+  app.get('/api/search/batches', (_req, res) => {
+    try {
+      res.json({ batches: engine.listBatches() });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load search batches' });
+    }
+  });
+
+  app.post('/api/search/batches', (req, res) => {
+    try {
+      const body = req.body as {
+        countries?: string[];
+        cities?: string[];
+        categories?: string[];
+        sources?: SourceId[];
+        perSourceLimit?: number;
+        totalLimit?: number | null;
+        maxConcurrency?: number;
+        options?: Partial<BatchOptions>;
+      };
+      const result = engine.createBatch({
+        countries: Array.isArray(body.countries) ? body.countries : [],
+        cities: Array.isArray(body.cities) ? body.cities : [],
+        categories: Array.isArray(body.categories) ? body.categories : [],
+        sources: Array.isArray(body.sources) ? body.sources : [],
+        perSourceLimit: typeof body.perSourceLimit === 'number' ? body.perSourceLimit : 30,
+        totalLimit: typeof body.totalLimit === 'number' ? body.totalLimit : null,
+        maxConcurrency: typeof body.maxConcurrency === 'number' ? body.maxConcurrency : 2,
+        options: {
+          enrichMissingContacts: Boolean(body.options?.enrichMissingContacts),
+          runWebsiteAudit: Boolean(body.options?.runWebsiteAudit),
+          runAiAnalysis: Boolean(body.options?.runAiAnalysis),
+          updateLeadScores: Boolean(body.options?.updateLeadScores),
+        },
+      });
+      res.status(201).json(result);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to create search batch' });
+    }
+  });
+
+  app.get('/api/search/batches/:batchId/jobs', (req, res) => {
+    try {
+      res.json({ jobs: engine.listJobs(req.params.batchId) });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load batch jobs' });
+    }
+  });
+
+  app.post('/api/search/batches/:batchId/pause', (req, res) => {
+    try {
+      engine.pauseBatch(req.params.batchId);
+      res.json({ paused: true, batches: engine.listBatches() });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to pause batch' });
+    }
+  });
+
+  app.post('/api/search/batches/:batchId/resume', (req, res) => {
+    try {
+      engine.resumeBatch(req.params.batchId);
+      res.json({ resumed: true, batches: engine.listBatches() });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to resume batch' });
+    }
+  });
+
+  app.post('/api/search/batches/:batchId/cancel', async (req, res) => {
+    try {
+      await engine.cancelBatch(req.params.batchId);
+      res.json({ cancelled: true, batches: engine.listBatches() });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to cancel batch' });
+    }
+  });
+
+  app.post('/api/search/batches/:batchId/retry', (req, res) => {
+    try {
+      const retried = engine.retryFailedInBatch(req.params.batchId);
+      res.json({ retried, batches: engine.listBatches() });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to retry batch jobs' });
+    }
+  });
+
+  app.get('/api/search/engine-jobs/:id', (req, res) => {
+    try {
+      const id = Number(req.params.id);
+      if (!Number.isInteger(id) || id <= 0) {
+        res.status(400).json({ error: 'Invalid engine job ID.' });
+        return;
+      }
+      const details = engine.getJobDetails(id);
+      if (!details.job) {
+        res.status(404).json({ error: 'Engine job not found.' });
+        return;
+      }
+      res.json(details);
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load engine job details' });
+    }
+  });
+
+  app.post('/api/import/chat-archive', (req, res) => {
+    try {
+      const body = req.body as {
+        filename?: string;
+        content?: string;
+        platform?: ChatPlatform;
+        city?: string;
+        category?: string;
+      };
+      const filename = typeof body.filename === 'string' && body.filename.trim() ? body.filename.trim() : 'chat_export.txt';
+      const content = typeof body.content === 'string' ? body.content : '';
+      const allowedPlatforms: ChatPlatform[] = ['auto', 'whatsapp', 'telegram', 'signal', 'facebook', 'instagram'];
+      const platform: ChatPlatform =
+        body.platform && allowedPlatforms.includes(body.platform) ? body.platform : 'auto';
+      const analysis = parseChatArchiveContent(
+        filename,
+        content,
+        platform,
+        typeof body.city === 'string' ? body.city.trim() : undefined,
+        typeof body.category === 'string' ? body.category.trim() : undefined,
+      );
+      const summary = mergeAndImportLeads(db, null, analysis.leads);
+      for (const bizId of summary.touchedBusinessIds) {
+        recalculateBusinessScore(db, bizId);
+      }
+      logActivity(
+        db,
+        'success',
+        'chat_import',
+        `Chat archive (${analysis.platform}) imported: ${summary.imported} new, ${summary.duplicates} merged`,
+      );
+      res.status(201).json({
+        platform: analysis.platform,
+        totalMessages: analysis.totalMessages,
+        uniqueSenders: analysis.uniqueSenders,
+        summary,
+      });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to parse chat archive' });
+    }
+  });
+
   app.post('/api/search/headless', async (req, res) => {
     try {
       const body = req.body as {
@@ -1214,20 +1378,31 @@ export async function startServer(
         limit?: number | null;
         queuePipeline?: boolean;
       };
-      const engine = body.engine;
-      if (engine !== 'overpass_osm' && engine !== 'serper_maps' && engine !== 'foursquare') {
+      const searchEngine = body.engine;
+      if (searchEngine !== 'overpass_osm' && searchEngine !== 'serper_maps' && searchEngine !== 'foursquare') {
         res.status(400).json({ error: 'Specify headless engine: overpass_osm | serper_maps | foursquare' });
         return;
       }
       const result = await runHeadlessCollectorJob(db, {
-        engine,
+        engine: searchEngine,
         city: typeof body.city === 'string' ? body.city : '',
         categories: Array.isArray(body.categories) ? body.categories : [],
         limit: typeof body.limit === 'number' ? body.limit : 40,
       });
       const importedIds = result.results.flatMap((r) => r.commit.importedBusinessIds);
+      const totalFound = result.results.reduce((acc, r) => acc + r.commit.detected, 0);
+      const totalImported = result.results.reduce((acc, r) => acc + r.commit.imported, 0);
+      const totalDuplicates = result.results.reduce((acc, r) => acc + r.commit.duplicates, 0);
+      const totalErrors = result.results.reduce((acc, r) => acc + r.commit.errors, 0);
       const queuedTasks = body.queuePipeline !== false ? enqueuePipelineForBusinesses(db, importedIds) : 0;
-      res.status(201).json({ ...result, queuedTasks });
+      res.status(201).json({
+        ...result,
+        totalFound,
+        totalImported,
+        totalDuplicates,
+        totalErrors,
+        queuedTasks,
+      });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Headless collection failed' });
     }
@@ -1462,7 +1637,7 @@ export async function startServer(
     try {
       const result = await sendTelegramAlert(
         db,
-        '✅ LeadHunter / Buildly Analytics: тестовое уведомление Telegram подключено и работает.',
+        '✅ LeadHunter: тестовое уведомление Telegram подключено и работает.',
       );
       res.json(result);
     } catch (err) {
@@ -1473,7 +1648,7 @@ export async function startServer(
   app.post('/api/automation/test-webhook', async (_req, res) => {
     try {
       const result = await sendWebhookEvent(db, 'test_connection', {
-        app: 'LeadHunter / Buildly Analytics',
+        app: 'LeadHunter',
         ok: true,
       });
       res.json(result);
@@ -1555,6 +1730,8 @@ export async function startServer(
         minAutoAiScore?: number;
         aiRpmDelayMs?: number;
         autoPipelineOnImport?: boolean;
+        autoAiOnImport?: boolean;
+        maxAutoAiPerDay?: number;
         workerEnabled?: boolean;
         scoringWeights?: {
           need?: number;
@@ -1609,6 +1786,17 @@ export async function startServer(
       if (typeof body.autoPipelineOnImport === 'boolean') {
         setSetting(db, 'auto_pipeline_on_import', body.autoPipelineOnImport ? '1' : '0');
       }
+      if (typeof body.autoAiOnImport === 'boolean') {
+        setSetting(db, 'auto_ai_on_import', body.autoAiOnImport ? '1' : '0');
+      }
+      if (
+        typeof body.maxAutoAiPerDay === 'number' &&
+        Number.isFinite(body.maxAutoAiPerDay) &&
+        body.maxAutoAiPerDay >= 0 &&
+        body.maxAutoAiPerDay <= 1000
+      ) {
+        setSetting(db, 'max_auto_ai_per_day', String(Math.round(body.maxAutoAiPerDay)));
+      }
       if (typeof body.workerEnabled === 'boolean') {
         setWorkerEnabled(db, body.workerEnabled);
       }
@@ -1662,7 +1850,7 @@ export async function startServer(
         res.status(404).json({ error: 'SQLite database file not found.' });
         return;
       }
-      res.download(dbFile, `buildly-backup-${new Date().toISOString().slice(0, 10)}.db`);
+      res.download(dbFile, `leadhunter-backup-${new Date().toISOString().slice(0, 10)}.db`);
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Database backup failed' });
     }
@@ -1709,7 +1897,7 @@ export async function startServer(
   }
 
   const targetPort = options.port ?? (Number(process.env.PORT) || 3000);
-  const targetHost = options.host ?? '0.0.0.0';
+  const targetHost = options.host ?? (process.env.HOST?.trim() || '127.0.0.1');
 
   const httpServer = await new Promise<Server>((resolve, reject) => {
     const srv = app.listen(targetPort, targetHost, () => resolve(srv));
@@ -1720,9 +1908,10 @@ export async function startServer(
   const boundPort =
     typeof addr === 'object' && addr !== null ? (addr as AddressInfo).port : targetPort;
 
-  console.log(`Buildly server running on http://${targetHost}:${boundPort}`);
+  console.log(`LeadHunter server running on http://${targetHost}:${boundPort}`);
 
   const shutdown = () => {
+    engine.shutdown();
     stopScheduler();
     stopWorker();
     try {

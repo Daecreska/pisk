@@ -128,8 +128,8 @@ export function parseChatArchiveContent(
     // Text format: Signal or WhatsApp (following chat-miner line-continuation rules)
     const lines = trimmed.split(/\r?\n/);
     const signalRegex = /^\[(\d{4}-\d{2}-\d{2}),\s*(\d{2}:\d{2})\]\s*([^:]+):\s*(.*)$/;
-    const waBracketRegex = /^[\u200e]?\[(\d{1,4}[./-]\d{1,2}[./-]\d{2,4},?\s+\d{1,2}:\d{2}(?::\d{2})?(?:\s*[AP]M)?)\]\s*([^:]+):\s*(.*)$/i;
-    const waDashRegex = /^[\u200e]?(\d{1,4}[./-]\d{1,2}[./-]\d{2,4},?\s+\d{1,2}:\d{2}(?:\s*[AP]M)?)\s*-\s*([^:]+):\s*(.*)$/i;
+    const waBracketRegex = /^[\u200e]?\[(\d{1,4}[./-]\d{1,2}[./-]\d{2,4},?\s+\d{1,2}:\d{2}(?::\d{2})?(?:[\s\u202f]*[AP]M)?)\]\s*([^:]+):\s*(.*)$/i;
+    const waDashRegex = /^[\u200e]?(\d{1,4}[./-]\d{1,2}[./-]\d{2,4},?\s+\d{1,2}:\d{2}(?:[\s\u202f]*[AP]M)?)\s*-\s*([^:]+):\s*(.*)$/i;
 
     const looksSignal =
       platformHint === 'signal' ||
@@ -212,9 +212,13 @@ export function parseChatArchiveContent(
     for (const em of msg.message.match(emailRe) || []) bucket.emails.add(em.toLowerCase());
     for (const u of msg.message.match(urlRe) || []) bucket.websites.add(u.replace(/[.,;)]+$/, ''));
     for (const ph of msg.message.match(phoneRe) || []) {
-      const digits = ph.replace(/\D/g, '');
+      const cleaned = ph.trim();
+      if (/^\d{4}-\d{2}-\d{2}\s+\d{2}/.test(cleaned) || /^\d{1,2}[./-]\d{1,2}[./-]\d{2,4}/.test(cleaned)) {
+        continue;
+      }
+      const digits = cleaned.replace(/\D/g, '');
       if (digits.length >= 9 && digits.length <= 15) {
-        bucket.phones.add(ph.trim());
+        bucket.phones.add(cleaned);
       }
     }
   }

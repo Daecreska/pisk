@@ -1,17 +1,23 @@
-import React, { useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
   BookmarkPlus,
   CheckCircle2,
   Loader2,
   MapPin,
+  Pause,
   Play,
   Plus,
+  RefreshCw,
+  RotateCcw,
   Search,
   Square,
   X,
 } from 'lucide-react';
 import type {
+  EngineBatchRecord,
+  EngineJobRecord,
+  EngineSourceAvailability,
   GeoPlatform,
   IntegrationStatusPayload,
   SavedPreset,
@@ -19,6 +25,35 @@ import type {
   SearchJobRecord,
   SearchJobStatus,
 } from '../types/dashboard';
+
+const ENGINE_SOURCE_OPTIONS: Array<{ id: string; label: string }> = [
+  { id: 'openstreetmap', label: 'OpenStreetMap' },
+  { id: 'google_maps', label: 'Google Maps' },
+  { id: '2gis', label: '2GIS' },
+  { id: 'yandex_maps', label: 'Yandex Maps' },
+  { id: 'avito', label: 'Avito' },
+  { id: 'vk', label: 'VK' },
+];
+
+interface EngineJobDetailPayload {
+  job: EngineJobRecord;
+  runs: Array<{
+    id: number;
+    source: string;
+    transport: string;
+    status: string;
+    logs_json: string;
+    started_at: string;
+    finished_at: string | null;
+  }>;
+  errors: Array<{
+    id: number;
+    source: string;
+    error_code: string;
+    message: string;
+    occurred_at: string;
+  }>;
+}
 
 export const DEFAULT_BUSINESS_CATEGORIES = [
   'Барбершопы',
@@ -94,6 +129,7 @@ const COLLECTION_ENGINES: Array<{
 interface SearchCompaniesViewProps {
   presets: { regions: SavedPreset[]; categories: SavedPreset[] };
   integrationStatus: IntegrationStatusPayload | null;
+  engineSources?: EngineSourceAvailability[];
   activeJobs: SearchJobRecord[];
   prefill: SearchPrefill | null;
   onClearPrefill: () => void;
@@ -127,6 +163,7 @@ interface SearchCompaniesViewProps {
 export const SearchCompaniesView: React.FC<SearchCompaniesViewProps> = ({
   presets,
   integrationStatus,
+  engineSources = [],
   activeJobs,
   prefill,
   onClearPrefill,
@@ -156,6 +193,159 @@ export const SearchCompaniesView: React.FC<SearchCompaniesViewProps> = ({
 
   const [submitting, setSubmitting] = useState(false);
   const [formError, setFormError] = useState('');
+
+  // Multi-Source Engine (async queue) state
+  const [msSources, setMsSources] = useState<string[]>(['openstreetmap']);
+  const [msCountry, setMsCountry] = useState('');
+  const [msConcurrency, setMsConcurrency] = useState(2);
+  const [msBatches, setMsBatches] = useState<EngineBatchRecord[]>([]);
+  const [msSelectedBatchId, setMsSelectedBatchId] = useState<string | null>(null);
+  const [msJobs, setMsJobs] = useState<EngineJobRecord[]>([]);
+  const [msJobDetail, setMsJobDetail] = useState<EngineJobDetailPayload | null>(null);
+  const [msBusy, setMsBusy] = useState(false);
+  const [msError, setMsError] = useState('');
+
+  const loadMsBatches = useCallback(async () => {
+    try {
+      const res = await fetch('/api/search/batches');
+      if (!res.ok) return;
+      const data = (await res.json()) as { batches?: EngineBatchRecord[] };
+      const list = data.batches ?? [];
+      setMsBatches(list);
+      setMsSelectedBatchId((prev) => prev ?? (list[0]?.batch_id ?? null));
+    } catch {
+      // ignore transient network poll error
+    }
+  }, []);
+
+  const loadMsBatchJobs = useCallback(async (batchId: string) => {
+    try {
+      const res = await fetch(`/api/search/batches/${encodeURIComponent(batchId)}/jobs`);
+      if (!res.ok) return;
+      const data = (await res.json()) as { jobs?: EngineJobRecord[] };
+      setMsJobs(data.jobs ?? []);
+    } catch {
+      // ignore transient poll error
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadMsBatches();
+  }, [loadMsBatches]);
+
+  useEffect(() => {
+    if (msSelectedBatchId) {
+      void loadMsBatchJobs(msSelectedBatchId);
+    } else {
+      setMsJobs([]);
+    }
+  }, [msSelectedBatchId, loadMsBatchJobs]);
+
+  const hasActiveMsBatch = msBatches.some((b) => b.status === 'running' || b.status === 'paused');
+
+  useEffect(() => {
+    if (!hasActiveMsBatch) return;
+    const timer = setInterval(() => {
+      void loadMsBatches();
+      if (msSelectedBatchId) {
+        void loadMsBatchJobs(msSelectedBatchId);
+      }
+    }, 2500);
+    return () => clearInterval(timer);
+  }, [hasActiveMsBatch, msSelectedBatchId, loadMsBatches, loadMsBatchJobs]);
+
+  const toggleMsSource = (sourceId: string) => {
+    setMsSources((prev) =>
+      prev.includes(sourceId) ? prev.filter((s) => s !== sourceId) : [...prev, sourceId],
+    );
+  };
+
+  const handleCreateMsBatch = async () => {
+    setMsError('');
+    if (!city.trim()) {
+      setMsError('Укажите город или регион в форме выше.');
+      return;
+    }
+    if (selectedCategories.length === 0) {
+      setMsError('Выберите хотя бы одну категорию бизнеса в форме выше.');
+      return;
+    }
+    if (msSources.length === 0) {
+      setMsError('Выберите хотя бы один источник Multi-Source Engine.');
+      return;
+    }
+    setMsBusy(true);
+    try {
+      const res = await fetch('/api/search/batches', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          countries: msCountry.trim() ? [msCountry.trim()] : [],
+          cities: [city.trim()],
+          categories: selectedCategories,
+          sources: msSources,
+          perSourceLimit: limit,
+          maxConcurrency: msConcurrency,
+          options: {
+            enrichMissingContacts,
+            runWebsiteAudit,
+            runAiAnalysis,
+            updateLeadScores,
+          },
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || 'Не удалось запустить Multi-Source batch.');
+      }
+      setMsSelectedBatchId(data.batchId as string);
+      await loadMsBatches();
+      await loadMsBatchJobs(data.batchId as string);
+    } catch (err) {
+      setMsError(err instanceof Error ? err.message : 'Ошибка запуска Multi-Source batch');
+    } finally {
+      setMsBusy(false);
+    }
+  };
+
+  const handleMsBatchAction = async (
+    batchId: string,
+    action: 'pause' | 'resume' | 'cancel' | 'retry',
+  ) => {
+    setMsError('');
+    try {
+      const res = await fetch(`/api/search/batches/${encodeURIComponent(batchId)}/${action}`, {
+        method: 'POST',
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || `Не удалось выполнить ${action}.`);
+      }
+      if (Array.isArray(data.batches)) {
+        setMsBatches(data.batches as EngineBatchRecord[]);
+      } else {
+        await loadMsBatches();
+      }
+      await loadMsBatchJobs(batchId);
+    } catch (err) {
+      setMsError(err instanceof Error ? err.message : `Ошибка действия ${action}`);
+    }
+  };
+
+  const handleInspectMsJob = async (jobId: number) => {
+    if (msJobDetail?.job.id === jobId) {
+      setMsJobDetail(null);
+      return;
+    }
+    try {
+      const res = await fetch(`/api/search/engine-jobs/${jobId}`);
+      if (!res.ok) return;
+      const data = (await res.json()) as EngineJobDetailPayload;
+      setMsJobDetail(data);
+    } catch {
+      // ignore transient error
+    }
+  };
 
   React.useEffect(() => {
     if (prefill) {
@@ -783,6 +973,289 @@ export const SearchCompaniesView: React.FC<SearchCompaniesViewProps> = ({
           </div>
         </section>
       )}
+
+      {/* Multi-Source Engine (Async Queue) */}
+      <section className="rounded-xl bg-[#1A1B1F] border border-[#25272D] p-5 space-y-4">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <h2 className="font-display text-base font-semibold text-[#F4F4F5]">
+              Multi-Source Engine (Асинхронная очередь)
+            </h2>
+            <p className="text-[11px] text-[#8E929B] mt-0.5">
+              Параллельный сбор по выбранным адаптерам с использованием города, категорий, лимита и опций постобработки из формы выше.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              void loadMsBatches();
+              if (msSelectedBatchId) void loadMsBatchJobs(msSelectedBatchId);
+            }}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#26282E] hover:bg-[#31343C] text-xs font-medium text-[#E4E4E7]"
+          >
+            <RefreshCw className="w-3.5 h-3.5" />
+            <span>Обновить</span>
+          </button>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+          {ENGINE_SOURCE_OPTIONS.map((opt) => {
+            const info = engineSources.find((s) => s.source === opt.id);
+            const status = info?.status ?? 'not_verified';
+            const checked = msSources.includes(opt.id);
+            const badgeCls =
+              status === 'connected'
+                ? 'bg-[#22C55E]/15 text-[#22C55E]'
+                : status === 'disconnected'
+                  ? 'bg-[#EF4444]/15 text-[#EF4444]'
+                  : 'bg-[#F59E0B]/15 text-[#F59E0B]';
+            return (
+              <label
+                key={opt.id}
+                title={info?.detail || ''}
+                className={`flex items-center justify-between gap-2 rounded-lg border px-3 py-2 text-xs cursor-pointer transition-colors ${
+                  checked
+                    ? 'bg-[#FF7A45]/15 border-[#FF7A45] text-[#F4F4F5]'
+                    : 'bg-[#141518] border-[#262830] text-[#A1A5B0] hover:border-[#373A45]'
+                }`}
+              >
+                <span className="flex items-center gap-2 min-w-0">
+                  <input
+                    type="checkbox"
+                    checked={checked}
+                    onChange={() => toggleMsSource(opt.id)}
+                    className="rounded accent-[#FF7A45]"
+                  />
+                  <span className="truncate font-medium">{opt.label}</span>
+                </span>
+                <span className={`px-1.5 py-0.5 rounded text-[10px] font-medium shrink-0 ${badgeCls}`}>
+                  {status === 'connected' ? 'ready' : status === 'disconnected' ? 'offline' : 'check'}
+                </span>
+              </label>
+            );
+          })}
+        </div>
+
+        <div className="flex flex-wrap items-end gap-3">
+          <div className="flex-1 min-w-[180px]">
+            <label htmlFor="ms-country-input" className="block text-[11px] text-[#8E929B] mb-1">
+              Страна (необязательно)
+            </label>
+            <input
+              id="ms-country-input"
+              type="text"
+              value={msCountry}
+              onChange={(e) => setMsCountry(e.target.value)}
+              placeholder="Например: Россия или Беларусь"
+              className="w-full h-9 rounded-lg bg-[#141518] border border-[#2B2D35] px-3 text-xs text-[#F4F4F5]"
+            />
+          </div>
+          <div className="w-36">
+            <label htmlFor="ms-concurrency-select" className="block text-[11px] text-[#8E929B] mb-1">
+              Параллельность
+            </label>
+            <select
+              id="ms-concurrency-select"
+              value={msConcurrency}
+              onChange={(e) => setMsConcurrency(Number(e.target.value))}
+              className="w-full h-9 rounded-lg bg-[#141518] border border-[#2B2D35] px-2.5 text-xs text-[#F4F4F5]"
+            >
+              <option value={1}>1 поток</option>
+              <option value={2}>2 потока</option>
+              <option value={3}>3 потока</option>
+            </select>
+          </div>
+          <button
+            type="button"
+            disabled={msBusy}
+            onClick={() => void handleCreateMsBatch()}
+            className="inline-flex items-center gap-2 h-9 px-4 rounded-lg bg-[#FF7A45] hover:bg-[#FF682C] text-[#141518] text-xs font-semibold disabled:opacity-50"
+          >
+            {msBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Play className="w-3.5 h-3.5" />}
+            <span>Запустить Multi-Source Batch</span>
+          </button>
+        </div>
+
+        {msError && (
+          <div className="rounded-lg bg-[#EF4444]/10 border border-[#EF4444]/30 px-3 py-2 text-xs text-[#EF4444] flex items-center gap-2">
+            <AlertCircle className="w-4 h-4 shrink-0" />
+            <span>{msError}</span>
+          </div>
+        )}
+
+        {msBatches.length > 0 && (
+          <div className="space-y-3 pt-2 border-t border-[#25272D]">
+            <div className="text-xs font-semibold text-[#E4E4E7]">Пакеты (Batches)</div>
+            <div className="space-y-2">
+              {msBatches.slice(0, 8).map((batch) => {
+                const selected = batch.batch_id === msSelectedBatchId;
+                return (
+                  <div
+                    key={batch.batch_id}
+                    className={`rounded-xl border p-3.5 space-y-2.5 ${
+                      selected ? 'bg-[#141518] border-[#FF7A45]/70' : 'bg-[#141518] border-[#262830]'
+                    }`}
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setMsSelectedBatchId(batch.batch_id)}
+                        className="text-left min-w-0"
+                      >
+                        <div className="flex items-center gap-2">
+                          <span className="text-xs font-mono font-semibold text-[#F4F4F5]">
+                            {batch.batch_id}
+                          </span>
+                          <span className="px-2 py-0.5 rounded bg-[#23252C] text-[10px] font-medium text-[#A1A5B0]">
+                            {batch.status}
+                          </span>
+                        </div>
+                        <div className="text-[11px] text-[#8E929B] mt-0.5 tabular-nums">
+                          Jobs: {batch.completed_jobs}/{batch.total_jobs} (err: {batch.failed_jobs}) · Found: {batch.found_count} · Imported: {batch.imported_count} · Dup: {batch.duplicate_count}
+                        </div>
+                      </button>
+
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {batch.status === 'running' && (
+                          <button
+                            type="button"
+                            onClick={() => void handleMsBatchAction(batch.batch_id, 'pause')}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-[#26282E] hover:bg-[#31343C] text-[11px] text-[#F59E0B]"
+                          >
+                            <Pause className="w-3 h-3" />
+                            <span>Pause</span>
+                          </button>
+                        )}
+                        {batch.status === 'paused' && (
+                          <button
+                            type="button"
+                            onClick={() => void handleMsBatchAction(batch.batch_id, 'resume')}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-[#26282E] hover:bg-[#31343C] text-[11px] text-[#22C55E]"
+                          >
+                            <Play className="w-3 h-3" />
+                            <span>Resume</span>
+                          </button>
+                        )}
+                        {(batch.status === 'running' || batch.status === 'paused') && (
+                          <button
+                            type="button"
+                            onClick={() => void handleMsBatchAction(batch.batch_id, 'cancel')}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-[#26282E] hover:bg-[#31343C] text-[11px] text-[#EF4444]"
+                          >
+                            <Square className="w-3 h-3" />
+                            <span>Cancel</span>
+                          </button>
+                        )}
+                        {batch.failed_jobs > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => void handleMsBatchAction(batch.batch_id, 'retry')}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-[#26282E] hover:bg-[#31343C] text-[11px] text-[#E4E4E7]"
+                          >
+                            <RotateCcw className="w-3 h-3" />
+                            <span>Retry Failed</span>
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+
+            {msSelectedBatchId && msJobs.length > 0 && (
+              <div className="space-y-2 pt-2">
+                <div className="text-xs font-semibold text-[#E4E4E7]">
+                  Задания пакета <span className="font-mono text-[#A1A5B0]">{msSelectedBatchId}</span>
+                </div>
+                <div className="rounded-xl bg-[#141518] border border-[#262830] overflow-x-auto">
+                  <table className="w-full text-left border-collapse text-xs">
+                    <thead>
+                      <tr className="border-b border-[#25272D] text-[11px] text-[#737782]">
+                        <th className="py-2 px-3">Source</th>
+                        <th className="py-2 px-3">Query</th>
+                        <th className="py-2 px-3">Status</th>
+                        <th className="py-2 px-3">Found / New / Dup</th>
+                        <th className="py-2 px-3">Logs</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[#22242A]">
+                      {msJobs.map((job) => (
+                        <React.Fragment key={job.id}>
+                          <tr className="hover:bg-[#1E2026]">
+                            <td className="py-2 px-3 font-mono text-[#E4E4E7]">{job.source}</td>
+                            <td className="py-2 px-3 text-[#A1A5B0]">{job.query}</td>
+                            <td className="py-2 px-3 text-[#E4E4E7]">{job.status}</td>
+                            <td className="py-2 px-3 tabular-nums text-[#A1A5B0]">
+                              {job.found_count} / <span className="text-[#22C55E]">{job.imported_count}</span> / <span className="text-[#F59E0B]">{job.duplicate_count}</span>
+                            </td>
+                            <td className="py-2 px-3">
+                              <button
+                                type="button"
+                                onClick={() => void handleInspectMsJob(job.id)}
+                                className="text-[11px] text-[#FF7A45] hover:text-[#FF9266]"
+                              >
+                                {msJobDetail?.job.id === job.id ? 'Скрыть' : 'Логи'}
+                              </button>
+                            </td>
+                          </tr>
+                          {msJobDetail?.job.id === job.id && (
+                            <tr className="bg-[#111216]">
+                              <td colSpan={5} className="p-3 space-y-2 text-[11px]">
+                                {msJobDetail.job.error_message && (
+                                  <div className="text-[#EF4444]">Error: {msJobDetail.job.error_message}</div>
+                                )}
+                                {msJobDetail.job.post_process_summary && (
+                                  <div className="text-[#22C55E]">{msJobDetail.job.post_process_summary}</div>
+                                )}
+                                {msJobDetail.runs.length > 0 && (
+                                  <div>
+                                    <div className="text-[#8E929B] font-semibold mb-1">Runs ({msJobDetail.runs.length}):</div>
+                                    {msJobDetail.runs.slice(0, 5).map((r) => {
+                                      let logsPreview = '';
+                                      try {
+                                        const parsed = JSON.parse(r.logs_json || '[]') as unknown[];
+                                        if (Array.isArray(parsed) && parsed.length > 0) {
+                                          logsPreview = parsed.slice(-3).map((x) => String(x)).join(' | ');
+                                        }
+                                      } catch {
+                                        logsPreview = '';
+                                      }
+                                      return (
+                                        <div key={r.id} className="text-[#A1A5B0] font-mono break-words">
+                                          #{r.id} [{r.transport}] {r.status} · {r.started_at.slice(0, 19).replace('T', ' ')}
+                                          {logsPreview ? ` — ${logsPreview}` : ''}
+                                        </div>
+                                      );
+                                    })}
+                                  </div>
+                                )}
+                                {msJobDetail.errors.length > 0 && (
+                                  <div>
+                                    <div className="text-[#EF4444] font-semibold mb-1">Errors ({msJobDetail.errors.length}):</div>
+                                    {msJobDetail.errors.slice(0, 8).map((er) => (
+                                      <div key={er.id} className="text-[#EF4444]/90 font-mono break-words">
+                                        [{er.error_code}] {er.message}
+                                      </div>
+                                    ))}
+                                  </div>
+                                )}
+                                {msJobDetail.runs.length === 0 && msJobDetail.errors.length === 0 && !msJobDetail.job.error_message && (
+                                  <div className="text-[#737782]">Записей логов пока нет.</div>
+                                )}
+                              </td>
+                            </tr>
+                          )}
+                        </React.Fragment>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+      </section>
     </div>
   );
 };

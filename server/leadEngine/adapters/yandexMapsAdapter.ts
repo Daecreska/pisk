@@ -9,6 +9,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { getGeoLeadScraperBackendUrl, resolveMcpServerPath } from '../../geoleadscraper.ts';
+import { getSecret } from '../../secrets.ts';
 import { getRuntimeDiagnostics } from '../runtimeDiagnostics.ts';
 import type { AdapterAvailability, AdapterSearchContext, LeadRecord } from '../types.ts';
 import { BaseSourceAdapter } from './baseAdapter.ts';
@@ -46,7 +47,7 @@ export class YandexMapsAdapter extends BaseSourceAdapter {
   }
 
   private getApiKey(): string {
-    return process.env.YANDEX_MAPS_API_KEY?.trim() ?? '';
+    return getSecret(this.db, 'YANDEX_MAPS_API_KEY') ?? '';
   }
 
   async checkAvailability(): Promise<AdapterAvailability> {
@@ -140,7 +141,7 @@ export class YandexMapsAdapter extends BaseSourceAdapter {
 
     ctx.onLog(`Yandex Geosearch API: querying "${ctx.query}" (results=${targetLimit})`);
 
-    const res = await fetch(url, { signal });
+    const res = await fetch(url, { signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)]) });
     if (!res.ok) {
       const text = await res.text();
       throw new Error(`Yandex Geosearch API HTTP ${res.status}: ${text.slice(0, 220)}`);

@@ -1,7 +1,25 @@
 const { spawnSync } = require('node:child_process');
+const fs = require('node:fs');
 const path = require('node:path');
 
-const electronBinary = require('electron');
+let electronBinary;
+try {
+  electronBinary = require('electron');
+} catch (err) {
+  console.error(
+    'Electron package binary could not be resolved:',
+    err instanceof Error ? err.message : String(err),
+  );
+  console.error('Run "node node_modules/electron/install.js" to download the Electron runtime binary.');
+  process.exit(1);
+}
+
+if (!electronBinary || !fs.existsSync(electronBinary)) {
+  console.error(`Electron binary not found at: ${electronBinary}`);
+  console.error('Run "node node_modules/electron/install.js" to download the Electron runtime binary.');
+  process.exit(1);
+}
+
 const smokeScript = path.resolve(__dirname, 'smoke-check.mjs');
 
 const result = spawnSync(electronBinary, [smokeScript], {

@@ -54,8 +54,11 @@ export function exportBusinessesToCsv(businesses: BusinessRecord[]): string {
 
   const escapeCell = (val: string | number | null | undefined): string => {
     if (val === null || val === undefined) return '';
-    const str = String(val);
-    if (str.includes(',') || str.includes('"') || str.includes('\n')) {
+    let str = String(val);
+    if (typeof val === 'string' && /^[=+\-@\t\r]/.test(str)) {
+      str = `'${str}`;
+    }
+    if (str.includes(',') || str.includes('"') || str.includes('\n') || str.includes('\r')) {
       return `"${str.replace(/"/g, '""')}"`;
     }
     return str;
@@ -84,7 +87,7 @@ export function exportBusinessesToCsv(businesses: BusinessRecord[]): string {
       .join(','),
   );
 
-  return [headers.join(','), ...rows].join('\n');
+  return `\uFEFF${[headers.join(','), ...rows].join('\n')}`;
 }
 
 export function computeDonutSegments(

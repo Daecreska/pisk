@@ -15,6 +15,12 @@ export const SUPPORTED_SECRET_KEYS = [
   'SERPER_API_KEY',
   'FOURSQUARE_API_KEY',
   'HUNTER_API_KEY',
+  'GOOGLE_PLACES_API_KEY',
+  'TWOGIS_API_KEY',
+  'YANDEX_MAPS_API_KEY',
+  'AVITO_CLIENT_ID',
+  'AVITO_CLIENT_SECRET',
+  'VK_ACCESS_TOKEN',
   'TELEGRAM_BOT_TOKEN',
   'TELEGRAM_CHAT_ID',
   'OUTBOUND_WEBHOOK_URL',
@@ -135,8 +141,22 @@ export function validateSecretFormatSync(keyName: SupportedSecretKey, rawValue: 
     case 'PAGESPEED_API_KEY':
     case 'SERPER_API_KEY':
     case 'HUNTER_API_KEY':
+    case 'GOOGLE_PLACES_API_KEY':
+    case 'TWOGIS_API_KEY':
+    case 'YANDEX_MAPS_API_KEY':
       if (!/^[0-9A-Za-z_-]{16,}$/.test(clean)) {
         throw new Error(`${keyName} должен состоять из латинских букв, цифр, "_" или "-" (от 16 символов).`);
+      }
+      break;
+    case 'AVITO_CLIENT_ID':
+    case 'AVITO_CLIENT_SECRET':
+      if (!/^[0-9A-Za-z_-]{8,}$/.test(clean)) {
+        throw new Error(`${keyName} должен состоять из латинских букв, цифр, "_" или "-" (от 8 символов).`);
+      }
+      break;
+    case 'VK_ACCESS_TOKEN':
+      if (!/^[0-9A-Za-z._-]{16,}$/.test(clean)) {
+        throw new Error('VK_ACCESS_TOKEN должен содержать не менее 16 ASCII-символов (латиница, цифры, ".", "_", "-").');
       }
       break;
     case 'FOURSQUARE_API_KEY':

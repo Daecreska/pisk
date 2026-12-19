@@ -18,16 +18,25 @@ try {
   const serverPath = path.resolve(process.cwd(), 'dist-server', 'server.mjs');
   const mod = await import(pathToFileURL(serverPath).href);
   const handle = await mod.startServer({ port: 0, host: '127.0.0.1' });
-  const res = await fetch(`http://127.0.0.1:${handle.port}/api/dashboard`);
-  if (!res.ok) {
-    throw new Error(`Dashboard HTTP check failed with status ${res.status}`);
-  }
-  const htmlRes = await fetch(`http://127.0.0.1:${handle.port}/`);
-  if (!htmlRes.ok) {
-    throw new Error(`Frontend HTML check failed with status ${htmlRes.status}`);
+  const base = `http://127.0.0.1:${handle.port}`;
+  const checks = [
+    '/api/dashboard',
+    '/api/businesses',
+    '/api/settings',
+    '/api/integrations/status',
+    '/api/search/sources',
+    '/api/export/xlsx',
+    '/api/export/pdf',
+    '/',
+  ];
+  for (const endpoint of checks) {
+    const res = await fetch(`${base}${endpoint}`);
+    if (!res.ok) {
+      throw new Error(`Smoke check failed for ${endpoint}: HTTP ${res.status}`);
+    }
   }
   handle.shutdown();
-  console.log(`Electron desktop smoke check OK (Node ${process.versions.node}, port ${handle.port})`);
+  console.log(`Electron desktop smoke check OK (Node ${process.versions.node}, port ${handle.port}, ${checks.length} endpoints verified)`);
 } finally {
   try {
     fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });

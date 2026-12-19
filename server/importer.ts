@@ -221,7 +221,7 @@ export function parseRawRecordsFromUpload(
   const buffer = Buffer.from(base64Content, 'base64');
 
   if (lower.endsWith('.json')) {
-    const text = buffer.toString('utf-8').trim();
+    const text = buffer.toString('utf-8').replace(/^\uFEFF/, '').trim();
     const parsed = JSON.parse(text) as unknown;
     let items: unknown[];
     if (Array.isArray(parsed)) {
@@ -257,9 +257,18 @@ export function parseRawRecordsFromUpload(
   }
 
   if (lower.endsWith('.csv') || lower.endsWith('.xlsx') || lower.endsWith('.xls')) {
-    const workbook = lower.endsWith('.csv')
-      ? XLSX.read(buffer.toString('utf-8'), { type: 'string' })
-      : XLSX.read(buffer, { type: 'buffer' });
+    let workbook: XLSX.WorkBook;
+    if (lower.endsWith('.csv')) {
+      const csvText = buffer.toString('utf-8').replace(/^\uFEFF/, '');
+      const firstLine = csvText.split(/\r?\n/).find((line) => line.trim().length > 0) || '';
+      const stripQuoted = firstLine.replace(/"[^"]*"/g, '');
+      const semicolonCount = (stripQuoted.match(/;/g) || []).length;
+      const commaCount = (stripQuoted.match(/,/g) || []).length;
+      const fsSep = semicolonCount > commaCount ? ';' : ',';
+      workbook = XLSX.read(csvText, { type: 'string', FS: fsSep });
+    } else {
+      workbook = XLSX.read(buffer, { type: 'buffer' });
+    }
     const firstSheetName = workbook.SheetNames[0];
     if (!firstSheetName) {
       throw new Error('Spreadsheet contains no sheets.');
@@ -336,9 +345,18 @@ function normalizeRecordsWithDedupe(
     if (col && rec[col] !== undefined && rec[col] !== null) {
       return stringValue(rec[col]);
     }
-    for (const alias of COLUMN_ALIASES[field]) {
+    const aliases = COLUMN_ALIASES[field];
+    for (const alias of aliases) {
       if (rec[alias] !== undefined && rec[alias] !== null) {
         const val = stringValue(rec[alias]);
+        if (val) return val;
+      }
+    }
+    for (const [key, raw] of Object.entries(rec)) {
+      if (raw === undefined || raw === null) continue;
+      const normKey = key.trim().toLowerCase().replace(/[\s-]+/g, '_');
+      if (aliases.includes(normKey)) {
+        const val = stringValue(raw);
         if (val) return val;
       }
     }
@@ -636,6 +654,17 @@ export function commitImportToSqlite(
   };
 }
 
+export function isVerifiedWebsiteCardSource(source: string): boolean {
+  const lower = source.trim().toLowerCase();
+  return (
+    lower.includes('google_maps') ||
+    lower.includes('google maps') ||
+    lower.includes('2gis') ||
+    lower.includes('yandex_maps') ||
+    lower.includes('yandex maps')
+  );
+}
+
 export function importGeoLeadScraperRecords(
   db: DatabaseSync,
   rawRecords: Array<Record<string, unknown>>,
@@ -644,6 +673,7 @@ export function importGeoLeadScraperRecords(
     city: string;
     category: string;
     collectedAt?: string;
+    treatMissingWebsiteAsAbsent?: boolean;
   },
 ): ImportCommitResult {
   const columnSet = new Set<string>();
@@ -653,11 +683,16 @@ export function importGeoLeadScraperRecords(
   const detectedColumns = Array.from(columnSet);
   const autoMapping = detectColumnMapping(detectedColumns);
 
+  const treatAbsent =
+    options.treatMissingWebsiteAsAbsent !== undefined
+      ? options.treatMissingWebsiteAsAbsent
+      : isVerifiedWebsiteCardSource(options.source);
+
   const normalized = normalizeRecordsWithDedupe(db, rawRecords, autoMapping, {
     source: options.source,
     city: options.city,
     category: options.category,
-    treatMissingWebsiteAsAbsent: true,
+    treatMissingWebsiteAsAbsent: treatAbsent,
   });
 
   return commitImportToSqlite(db, normalized, options.collectedAt);

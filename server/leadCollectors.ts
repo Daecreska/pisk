@@ -48,7 +48,7 @@ async function geocodeCityBounds(city: string): Promise<{
   const url = `https://nominatim.openstreetmap.org/search?format=json&limit=1&q=${encodeURIComponent(city)}`;
   const res = await fetch(url, {
     signal: AbortSignal.timeout(10000),
-    headers: { 'User-Agent': 'BuildlyLeadHunter/2.0 (headless-lead-collector)' },
+    headers: { 'User-Agent': 'LeadHunter/2.0 (headless-lead-collector)' },
   });
   if (!res.ok) {
     throw new Error(`Nominatim geocoder returned HTTP ${res.status}`);
@@ -107,17 +107,11 @@ export async function collectFromOverpassOsm(
   }
 
   const ql = `[out:json][timeout:25];(${clauses.join('')});out center ${cap};`;
-  const res = await fetch('https://overpass-api.de/api/interpreter', {
-    method: 'POST',
-    signal: AbortSignal.timeout(30000),
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' },
-    body: `data=${encodeURIComponent(ql)}`,
-  });
-  if (!res.ok) {
-    throw new Error(`Overpass API returned HTTP ${res.status}`);
-  }
-
-  const json = (await res.json()) as {
+  const endpoints = [
+    'https://overpass-api.de/api/interpreter',
+    'https://maps.mail.ru/osm/tools/overpass/api/interpreter',
+  ];
+  let json: {
     elements?: Array<{
       type: string;
       id: number;
@@ -126,7 +120,46 @@ export async function collectFromOverpassOsm(
       center?: { lat: number; lon: number };
       tags?: Record<string, string>;
     }>;
-  };
+  } | null = null;
+  let lastError: string | null = null;
+
+  for (const endpoint of endpoints) {
+    try {
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        signal: AbortSignal.timeout(25000),
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8',
+          'User-Agent': 'LeadHunter/2.0 (headless-lead-collector)',
+        },
+        body: `data=${encodeURIComponent(ql)}`,
+      });
+      const text = await res.text();
+      if (!res.ok || !text.trim().startsWith('{')) {
+        lastError = `${endpoint} returned HTTP ${res.status}`;
+        continue;
+      }
+      const parsed = JSON.parse(text) as {
+        elements?: Array<{
+          type: string;
+          id: number;
+          lat?: number;
+          lon?: number;
+          center?: { lat: number; lon: number };
+          tags?: Record<string, string>;
+        }>;
+      };
+      json = parsed;
+      if ((parsed.elements?.length ?? 0) > 0) {
+        break;
+      }
+    } catch (err) {
+      lastError = err instanceof Error ? err.message : String(err);
+    }
+  }
+  if (!json) {
+    throw new Error(`Overpass API failed across mirrors: ${lastError || 'unknown error'}`);
+  }
 
   const elements = json.elements ?? [];
   return elements
@@ -322,6 +355,7 @@ export async function runHeadlessCollectorJob(
         source: sourceLabel,
         city,
         category,
+        treatMissingWebsiteAsAbsent: false,
       });
 
       for (const bizId of commit.importedBusinessIds) {

@@ -31,6 +31,8 @@ import type {
   BusinessRecord,
   CrmRecord,
   DashboardPayload,
+  EngineRuntimeDiagnostics,
+  EngineSourceAvailability,
   GeoPlatform,
   IntegrationStatusPayload,
   NavSection,
@@ -103,6 +105,8 @@ export default function App() {
   const [searchJobs, setSearchJobs] = useState<SearchJobRecord[]>([]);
   const [activeBatchId, setActiveBatchId] = useState<string | null>(null);
   const [integrationStatus, setIntegrationStatus] = useState<IntegrationStatusPayload | null>(null);
+  const [engineSources, setEngineSources] = useState<EngineSourceAvailability[]>([]);
+  const [engineDiagnostics, setEngineDiagnostics] = useState<EngineRuntimeDiagnostics | null>(null);
   const [checkingIntegrations, setCheckingIntegrations] = useState(false);
   const [searchPrefill, setSearchPrefill] = useState<SearchPrefill | null>(null);
   const [automationStatus, setAutomationStatus] = useState<AutomationStatusPayload | null>(null);
@@ -131,9 +135,20 @@ export default function App() {
   const recheckIntegrations = useCallback(async () => {
     setCheckingIntegrations(true);
     try {
-      const res = await fetch('/api/integrations/status');
-      if (res.ok) {
-        setIntegrationStatus(await res.json());
+      const [intRes, srcRes] = await Promise.all([
+        fetch('/api/integrations/status'),
+        fetch('/api/search/sources?refresh=1'),
+      ]);
+      if (intRes.ok) {
+        setIntegrationStatus(await intRes.json());
+      }
+      if (srcRes.ok) {
+        const sData = (await srcRes.json()) as {
+          sources?: EngineSourceAvailability[];
+          diagnostics?: EngineRuntimeDiagnostics;
+        };
+        setEngineSources(sData.sources ?? []);
+        setEngineDiagnostics(sData.diagnostics ?? null);
       }
     } finally {
       setCheckingIntegrations(false);
@@ -742,7 +757,7 @@ export default function App() {
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = 'buildly-sqlite-export.csv';
+    a.download = 'leadhunter-sqlite-export.csv';
     a.click();
     URL.revokeObjectURL(url);
   };
@@ -928,6 +943,7 @@ export default function App() {
                 <SearchCompaniesView
                   presets={searchPresets}
                   integrationStatus={integrationStatus}
+                  engineSources={engineSources}
                   activeJobs={activeBatchJobs}
                   prefill={searchPrefill}
                   onClearPrefill={() => setSearchPrefill(null)}
@@ -955,6 +971,8 @@ export default function App() {
               {activeSection === 'integration-status' && (
                 <IntegrationStatusView
                   status={integrationStatus}
+                  engineSources={engineSources}
+                  engineDiagnostics={engineDiagnostics}
                   checking={checkingIntegrations}
                   onRecheck={recheckIntegrations}
                   onOpenSettings={() => setActiveSection('settings')}

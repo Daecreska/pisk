@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import type { DatabaseSync } from 'node:sqlite';
+import { getSecret, type SupportedSecretKey } from '../secrets.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -48,7 +49,7 @@ let cachedBinaryCheck: {
   chromiumPath: string | null;
 } | null = null;
 
-async function getPythonExecutable(): Promise<{ bin: string; version: string } | null> {
+export async function findPythonExecutable(): Promise<{ bin: string; version: string } | null> {
   const candidates = process.platform === 'win32' ? ['python', 'py', 'python3'] : ['python3', 'python'];
   for (const bin of candidates) {
     try {
@@ -131,7 +132,7 @@ export async function getRuntimeDiagnostics(
 ): Promise<RuntimeDiagnostics> {
   const nowMs = Date.now();
   if (!cachedBinaryCheck || forceRefresh || nowMs - cachedBinaryCheck.checkedAtMs > 30_000) {
-    const py = await getPythonExecutable();
+    const py = await findPythonExecutable();
     const pythonVersion = py?.version ?? null;
 
     const [playwright, parser2gis, avitoSdk, vkApi, chatMiner, chromiumPath] = await Promise.all([
@@ -177,9 +178,8 @@ export async function getRuntimeDiagnostics(
     (resDir ? fs.existsSync(path.join(resDir, 'geoleadscraper-mcp.mjs')) : false) ||
     fs.existsSync(path.resolve(process.cwd(), 'server', 'geoleadscraper-mcp.mjs'));
 
-  const hasKey = (name: string): boolean => {
-    const val = process.env[name]?.trim() ?? '';
-    return Boolean(val && !val.startsWith('MY_'));
+  const hasKey = (name: SupportedSecretKey): boolean => {
+    return Boolean(getSecret(db, name));
   };
 
   return {

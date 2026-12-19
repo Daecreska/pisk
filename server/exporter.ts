@@ -118,7 +118,7 @@ export async function buildDatabasePdfBuffer(
 ): Promise<Buffer> {
   const dashboard = getDashboardData(db);
   return renderPdfToBuffer((doc, fonts) => {
-    doc.font(fonts.bold).fontSize(18).fillColor('#111214').text('LeadHunter / Buildly Analytics — Отчёт по базе лидов');
+    doc.font(fonts.bold).fontSize(18).fillColor('#111214').text('LeadHunter — Отчёт по базе лидов');
     doc.font(fonts.regular).fontSize(9).fillColor('#52555E').text(`Сформировано из SQLite: ${new Date().toISOString().slice(0, 19).replace('T', ' ')}`);
     doc.moveDown(1);
 

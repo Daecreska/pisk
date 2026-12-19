@@ -228,8 +228,8 @@ export interface WebsiteAuditRecord {
   has_viewport_meta: number;
   has_h1: number;
   has_contact_form?: number;
-  has_tel_link?: number;
-  has_mailto_link?: number;
+  has_phone_link?: number;
+  has_email_link?: number;
   has_messengers?: number;
   has_online_booking?: number;
   booking_providers_json?: string;
@@ -381,6 +381,8 @@ export interface SettingsPayload {
   minAutoAiScore: number;
   aiRpmDelayMs: number;
   autoPipelineOnImport: boolean;
+  autoAiOnImport?: boolean;
+  maxAutoAiPerDay?: number;
   workerEnabled: boolean;
   scoringWeights: {
     need: number;
@@ -578,5 +580,54 @@ export interface EngineRuntimeDiagnostics {
     backendReachable: boolean;
     mcpScriptPresent: boolean;
   };
+}
+
+export interface EngineBatchRecord {
+  batch_id: string;
+  countries_json: string;
+  cities_json: string;
+  categories_json: string;
+  sources_json: string;
+  per_source_limit: number;
+  total_limit: number | null;
+  max_concurrency: number;
+  status: string;
+  total_jobs: number;
+  completed_jobs: number;
+  failed_jobs: number;
+  found_count: number;
+  imported_count: number;
+  duplicate_count: number;
+  error_count: number;
+  created_at: string;
+  started_at: string | null;
+  finished_at: string | null;
+  updated_at: string;
+}
+
+export interface EngineJobRecord {
+  id: number;
+  batch_id: string;
+  source: string;
+  country: string;
+  city: string;
+  category: string;
+  query: string;
+  requested_limit: number;
+  status: string;
+  supports_cancel: number;
+  supports_progress: number;
+  progress_current: number | null;
+  progress_total: number | null;
+  found_count: number;
+  imported_count: number;
+  duplicate_count: number;
+  error_count: number;
+  duration_ms: number | null;
+  post_process_summary: string | null;
+  error_message: string | null;
+  started_at: string | null;
+  finished_at: string | null;
+  updated_at: string;
 }
 

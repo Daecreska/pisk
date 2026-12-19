@@ -28,6 +28,17 @@ jobs:
       - name: Install dependencies
         run: npm install --no-audit --no-fund
 
+      - name: Verify Electron runtime binary
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "node_modules/electron/dist/electron.exe")) {
+            Write-Host "Electron binary missing; running install script..."
+            node node_modules/electron/install.js
+          }
+          if (-not (Test-Path "node_modules/electron/dist/electron.exe")) {
+            throw "Electron binary still missing after install script."
+          }
+
       - name: TypeScript lint check
         run: npm run lint
 

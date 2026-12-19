@@ -147,7 +147,7 @@ export async function fetchWithSsrfRedirectGuard(
       redirect: 'manual',
       signal: AbortSignal.timeout(timeoutMs),
       headers: {
-        'User-Agent': 'BuildlyWebsiteAuditor/2.0',
+        'User-Agent': 'LeadHunterWebsiteAuditor/2.0',
         Accept: 'text/html,application/xhtml+xml;q=0.9,*/*;q=0.8',
         ...(options.headers || {}),
       },
@@ -294,7 +294,7 @@ export function evaluateHtmlAudit(
   let score = 0;
 
   if (httpStatus >= 200 && httpStatus < 400) {
-    score += 30;
+    score += 25;
     auditEvidence.push({ check: 'HTTP Status', status: 'pass', detail: `HTTP ${httpStatus} (${responseTimeMs}ms)` });
   } else {
     issues.push(`HTTP error status ${httpStatus}`);
@@ -302,7 +302,7 @@ export function evaluateHtmlAudit(
   }
 
   if (isHttps) {
-    score += 20;
+    score += 15;
     auditEvidence.push({ check: 'HTTPS', status: 'pass', detail: 'Served over HTTPS' });
   } else {
     issues.push('Site is not served over HTTPS');
@@ -310,9 +310,9 @@ export function evaluateHtmlAudit(
   }
 
   if (responseTimeMs <= 1200) {
-    score += 15;
+    score += 10;
   } else if (responseTimeMs <= 2500) {
-    score += 8;
+    score += 5;
     issues.push(`Moderate server response time (${responseTimeMs}ms)`);
   } else {
     issues.push(`Slow server response time (${responseTimeMs}ms)`);
@@ -346,7 +346,12 @@ export function evaluateHtmlAudit(
     issues.push('Missing <h1> heading');
   }
 
-  if (!hasContactForm && !hasMessengers && !hasOnlineBooking) {
+  if (hasContactForm || hasMessengers || hasOnlineBooking) {
+    score += 15;
+  } else if (hasPhoneLink || hasEmailLink) {
+    score += 5;
+    issues.push('No contact form, messenger link, or online booking detected');
+  } else {
     issues.push('No contact form, messenger link, or online booking detected');
   }
   if (isSpaShell) {

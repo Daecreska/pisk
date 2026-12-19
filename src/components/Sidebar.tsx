@@ -93,7 +93,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
             <rect x="11.5" y="15.1" width="6.2" height="6.2" rx="1.4" transform="rotate(45 14 18.2)" fill="#FF7A45" />
           </svg>
           <span className="font-display text-lg font-semibold tracking-tight text-[#F4F4F5] whitespace-nowrap">
-            Buildly
+            LeadHunter
           </span>
         </button>
 

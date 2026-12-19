@@ -90,9 +90,11 @@ async function bootApp() {
   });
 
   mainWindow.webContents.on('will-navigate', (event, targetUrl) => {
-    if (!targetUrl.startsWith(appUrl) && /^https?:\/\//i.test(targetUrl)) {
+    if (!targetUrl.startsWith(appUrl)) {
       event.preventDefault();
-      void shell.openExternal(targetUrl);
+      if (/^https?:\/\//i.test(targetUrl)) {
+        void shell.openExternal(targetUrl);
+      }
     }
   });
 

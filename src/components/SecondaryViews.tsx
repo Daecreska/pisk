@@ -854,7 +854,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `buildly-report-${rep.id}.json`;
+    a.download = `leadhunter-report-${rep.id}.json`;
     a.click();
     URL.revokeObjectURL(url);
   };
@@ -1099,6 +1099,12 @@ const SECRET_META: Array<{ keyName: string; label: string; placeholder: string }
   { keyName: 'SERPER_API_KEY', label: 'Serper.dev Search & Maps Key', placeholder: 'Serper API key' },
   { keyName: 'FOURSQUARE_API_KEY', label: 'Foursquare Places API Key', placeholder: 'fsq3...' },
   { keyName: 'HUNTER_API_KEY', label: 'Hunter.io Domain Search Key', placeholder: 'Hunter API key' },
+  { keyName: 'GOOGLE_PLACES_API_KEY', label: 'Google Places API (New) Key', placeholder: 'AIza...' },
+  { keyName: 'TWOGIS_API_KEY', label: '2GIS Catalog API 3.0 Key', placeholder: '2GIS API key' },
+  { keyName: 'YANDEX_MAPS_API_KEY', label: 'Yandex Geosearch API Key', placeholder: 'Yandex API key' },
+  { keyName: 'AVITO_CLIENT_ID', label: 'Avito API Client ID (optional)', placeholder: 'Avito client_id' },
+  { keyName: 'AVITO_CLIENT_SECRET', label: 'Avito API Client Secret (optional)', placeholder: 'Avito client_secret' },
+  { keyName: 'VK_ACCESS_TOKEN', label: 'VK API Service/Access Token', placeholder: 'vk1.a...' },
   { keyName: 'TELEGRAM_BOT_TOKEN', label: 'Telegram Bot Token', placeholder: '123456:ABC-DEF...' },
   { keyName: 'TELEGRAM_CHAT_ID', label: 'Telegram Target Chat ID', placeholder: '-100... or user id' },
   { keyName: 'OUTBOUND_WEBHOOK_URL', label: 'Outbound Webhook URL', placeholder: 'https://hooks.example.com/...' },
@@ -1134,6 +1140,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [aiRpmDelayMs, setAiRpmDelayMs] = useState<number>(settings?.aiRpmDelayMs ?? 3500);
   const [autoPipelineOnImport, setAutoPipelineOnImport] = useState<boolean>(
     settings?.autoPipelineOnImport ?? true,
+  );
+  const [autoAiOnImport, setAutoAiOnImport] = useState<boolean>(
+    settings?.autoAiOnImport ?? false,
+  );
+  const [maxAutoAiPerDay, setMaxAutoAiPerDay] = useState<number>(
+    settings?.maxAutoAiPerDay ?? 15,
   );
   const [workerEnabled, setWorkerEnabled] = useState<boolean>(settings?.workerEnabled ?? true);
   const [weights, setWeights] = useState(
@@ -1193,6 +1205,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       setMinAutoAiScore(settings.minAutoAiScore);
       setAiRpmDelayMs(settings.aiRpmDelayMs);
       setAutoPipelineOnImport(settings.autoPipelineOnImport);
+      setAutoAiOnImport(settings.autoAiOnImport ?? false);
+      setMaxAutoAiPerDay(settings.maxAutoAiPerDay ?? 15);
       setWorkerEnabled(settings.workerEnabled);
       setWeights(settings.scoringWeights);
       setGeoUrl(settings.geoleadscraperBackendUrl || 'http://localhost:5050');
@@ -1235,6 +1249,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         minAutoAiScore,
         aiRpmDelayMs,
         autoPipelineOnImport,
+        autoAiOnImport,
+        maxAutoAiPerDay,
         workerEnabled,
         scoringWeights: weights,
         geoleadscraperBackendUrl: geoUrl,
@@ -1778,12 +1794,24 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 className="accent-[#FF7A45]"
               />
               <span className="text-[#E4E4E7] font-medium">
-                Автоматический pipeline после импорта / парсинга (Enrich → Audit → Score → AI → Telegram)
+                Автоматический pipeline после импорта / парсинга (Enrich → Audit → Score → Telegram)
+              </span>
+            </label>
+
+            <label className="flex items-center gap-2.5 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={autoAiOnImport}
+                onChange={(e) => setAutoAiOnImport(e.target.checked)}
+                className="accent-[#FF7A45]"
+              />
+              <span className="text-[#E4E4E7] font-medium">
+                Разрешить авто-запуск AI-анализа при импорте (по умолчанию выключено для экономии квот)
               </span>
             </label>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
             <div>
               <label htmlFor="min-auto-ai" className="block text-[#A1A5B0] mb-1">
                 Минимальный Lead Score для авто-запуска AI
@@ -1795,6 +1823,20 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 max={100}
                 value={minAutoAiScore}
                 onChange={(e) => setMinAutoAiScore(Number(e.target.value))}
+                className="w-full h-9 rounded-lg bg-[#141518] border border-[#2B2D35] px-3 text-[#F4F4F5] tabular-nums"
+              />
+            </div>
+            <div>
+              <label htmlFor="max-auto-ai-day" className="block text-[#A1A5B0] mb-1">
+                Лимит авто AI-анализов в день
+              </label>
+              <input
+                id="max-auto-ai-day"
+                type="number"
+                min={0}
+                max={1000}
+                value={maxAutoAiPerDay}
+                onChange={(e) => setMaxAutoAiPerDay(Number(e.target.value))}
                 className="w-full h-9 rounded-lg bg-[#141518] border border-[#2B2D35] px-3 text-[#F4F4F5] tabular-nums"
               />
             </div>

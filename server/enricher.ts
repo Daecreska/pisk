@@ -79,13 +79,26 @@ export async function enrichBusinessContacts(
         };
         for (const item of data.organic ?? []) {
           if (!item.link) continue;
-          if (isSocialLink(item.link)) {
-            socialsFound.push(item.link);
+          let parsedLink: URL;
+          try {
+            parsedLink = new URL(item.link.trim());
+            if (
+              (parsedLink.protocol !== 'http:' && parsedLink.protocol !== 'https:') ||
+              !parsedLink.hostname.includes('.')
+            ) {
+              continue;
+            }
+          } catch {
             continue;
           }
-          if (!isDirectoryOrSocial(item.link) && !websiteFound) {
-            websiteFound = item.link;
-            website = item.link;
+          const safeLink = parsedLink.toString();
+          if (isSocialLink(safeLink)) {
+            socialsFound.push(safeLink);
+            continue;
+          }
+          if (!isDirectoryOrSocial(safeLink) && !websiteFound) {
+            websiteFound = safeLink;
+            website = safeLink;
           }
         }
       }

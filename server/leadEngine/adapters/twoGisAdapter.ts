@@ -10,7 +10,8 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
-import { getRuntimeDiagnostics } from '../runtimeDiagnostics.ts';
+import { getSecret } from '../../secrets.ts';
+import { findPythonExecutable, getRuntimeDiagnostics } from '../runtimeDiagnostics.ts';
 import type { AdapterAvailability, AdapterSearchContext, LeadRecord } from '../types.ts';
 import { BaseSourceAdapter, registerChildProcess } from './baseAdapter.ts';
 
@@ -50,7 +51,7 @@ export class TwoGisAdapter extends BaseSourceAdapter {
   }
 
   private getApiKey(): string {
-    return process.env.TWOGIS_API_KEY?.trim() ?? '';
+    return getSecret(this.db, 'TWOGIS_API_KEY') ?? '';
   }
 
   async checkAvailability(): Promise<AdapterAvailability> {
@@ -133,7 +134,7 @@ export class TwoGisAdapter extends BaseSourceAdapter {
       const url = new URL('https://catalog.api.2gis.com/2.0/region/search');
       url.searchParams.set('q', city.trim());
       url.searchParams.set('key', apiKey);
-      const res = await fetch(url, { signal });
+      const res = await fetch(url, { signal: AbortSignal.any([signal, AbortSignal.timeout(10_000)]) });
       if (!res.ok) return null;
       const json = (await res.json()) as {
         result?: { items?: Array<{ id?: string | number; name?: string }> };
@@ -175,7 +176,7 @@ export class TwoGisAdapter extends BaseSourceAdapter {
       );
       url.searchParams.set('key', apiKey);
 
-      const res = await fetch(url, { signal });
+      const res = await fetch(url, { signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)]) });
       if (!res.ok) {
         const txt = await res.text();
         throw new Error(`2GIS API HTTP ${res.status}: ${txt.slice(0, 200)}`);
@@ -287,15 +288,28 @@ export class TwoGisAdapter extends BaseSourceAdapter {
       throw new Error('2GIS headless worker script not found.');
     }
 
-    const pyBin = process.platform === 'win32' ? 'python' : 'python3';
-    ctx.onLog(`Spawning isolated parser-2gis-new headless worker for "${ctx.query}"...`);
+    const py = await findPythonExecutable();
+    if (!py) {
+      throw new Error('Python executable (python3/python/py) not found on PATH.');
+    }
+    const pyArgs =
+      py.bin === 'py'
+        ? ['-3', workerPath, '--city', ctx.city, '--query', ctx.category || ctx.query, '--limit', String(ctx.limit)]
+        : [workerPath, '--city', ctx.city, '--query', ctx.category || ctx.query, '--limit', String(ctx.limit)];
+    ctx.onLog(`Spawning isolated parser-2gis-new headless worker (${py.bin}) for "${ctx.query}"...`);
     return new Promise<LeadRecord[]>((resolve, reject) => {
-      const child = spawn(
-        pyBin,
-        [workerPath, '--city', ctx.city, '--query', ctx.category || ctx.query, '--limit', String(ctx.limit)],
-        { stdio: ['ignore', 'pipe', 'pipe'] },
-      );
+      let settled = false;
+      const child = spawn(py.bin, pyArgs, { stdio: ['ignore', 'pipe', 'pipe'] });
       registerChildProcess(ctx.jobId, child);
+
+      const finish = (err: Error | null, rows?: LeadRecord[]) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        signal.removeEventListener('abort', onAbort);
+        if (err) reject(err);
+        else resolve(rows || []);
+      };
 
       let stdout = '';
       let stderr = '';
@@ -310,27 +324,29 @@ export class TwoGisAdapter extends BaseSourceAdapter {
 
       const onAbort = () => {
         child.kill('SIGTERM');
-        reject(new Error('2GIS search cancelled by user.'));
+        finish(new Error('2GIS search cancelled by user.'));
       };
       signal.addEventListener('abort', onAbort, { once: true });
 
       const timer = setTimeout(() => {
         child.kill('SIGTERM');
-        reject(new Error('2GIS headless worker timed out after 180s.'));
+        finish(new Error('2GIS headless worker timed out after 180s.'));
       }, 180_000);
 
+      child.once('error', (spawnErr) => {
+        finish(new Error(`Failed to spawn 2GIS worker (${py.bin}): ${spawnErr.message}`));
+      });
+
       child.once('exit', (code) => {
-        clearTimeout(timer);
-        signal.removeEventListener('abort', onAbort);
         if (code !== 0) {
-          reject(new Error(`2GIS worker exited with code ${code}: ${stderr.slice(-300)}`));
+          finish(new Error(`2GIS worker exited with code ${code}: ${stderr.slice(-300)}`));
           return;
         }
         try {
           const parsed = JSON.parse(stdout) as LeadRecord[];
-          resolve(Array.isArray(parsed) ? parsed : []);
+          finish(null, Array.isArray(parsed) ? parsed : []);
         } catch (err) {
-          reject(new Error(`Invalid JSON from 2GIS worker: ${err instanceof Error ? err.message : String(err)}`));
+          finish(new Error(`Invalid JSON from 2GIS worker: ${err instanceof Error ? err.message : String(err)}`));
         }
       });
     });

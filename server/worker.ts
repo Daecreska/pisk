@@ -137,6 +137,7 @@ export async function sendWebhookEvent(
 
   const res = await fetch(webhookUrl, {
     method: 'POST',
+    redirect: 'manual',
     signal: AbortSignal.timeout(10000),
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
@@ -145,6 +146,9 @@ export async function sendWebhookEvent(
       data: payload,
     }),
   });
+  if (res.status >= 300 && res.status < 400) {
+    throw new Error(`Webhook redirect blocked for security (HTTP ${res.status}). Use the final direct endpoint URL.`);
+  }
   if (!res.ok) {
     throw new Error(`Webhook returned HTTP ${res.status}`);
   }
@@ -238,11 +242,31 @@ async function executeTaskPayload(db: DatabaseSync, row: TaskQueueRow): Promise<
       }
       const score = recalculateBusinessScore(db, row.business_id);
 
+      const autoAiEnabled = getSetting(db, 'auto_ai_on_import', '0') === '1';
+      const maxAutoAiPerDay = Math.max(0, Number(getSetting(db, 'max_auto_ai_per_day', '15')) || 0);
       const avail = getProviderAvailability(db);
       const hasAi =
-        avail.geminiConfigured || avail.groqConfigured || avail.openrouterConfigured;
-      if (score.totalScore >= minAutoAiScore && hasAi) {
-        enqueueTask(db, 'ai_analyze', row.business_id);
+        avail.geminiConfigured ||
+        avail.groqConfigured ||
+        avail.openrouterConfigured ||
+        avail.ollamaConfigured;
+      if (autoAiEnabled && maxAutoAiPerDay > 0 && score.totalScore >= minAutoAiScore && hasAi) {
+        const dayStart = `${new Date().toISOString().slice(0, 10)}T00:00:00.000Z`;
+        const todayCountRow = db
+          .prepare(
+            "SELECT COUNT(*) AS cnt FROM task_queue WHERE task_type = 'ai_analyze' AND created_at >= ?",
+          )
+          .get(dayStart) as { cnt: number };
+        if ((todayCountRow?.cnt ?? 0) < maxAutoAiPerDay) {
+          enqueueTask(db, 'ai_analyze', row.business_id, { trigger: 'auto' });
+        } else {
+          logActivity(
+            db,
+            'info',
+            'worker',
+            `Skipped auto AI analysis for business #${row.business_id}: daily cap (${maxAutoAiPerDay}) reached`,
+          );
+        }
       }
       if (
         score.priorityTier === 'A' &&

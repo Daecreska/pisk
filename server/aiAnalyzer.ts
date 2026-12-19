@@ -450,7 +450,7 @@ async function callSingleProviderJson(
         Authorization: `Bearer ${apiKey}`,
         'Content-Type': 'application/json',
         'HTTP-Referer': process.env.APP_URL || 'http://localhost:3000',
-        'X-Title': 'LeadHunter Buildly Analytics',
+        'X-Title': 'LeadHunter',
       },
       body: JSON.stringify({
         model,

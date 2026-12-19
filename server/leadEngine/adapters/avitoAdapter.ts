@@ -11,7 +11,7 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
-import { getRuntimeDiagnostics } from '../runtimeDiagnostics.ts';
+import { findPythonExecutable, getRuntimeDiagnostics } from '../runtimeDiagnostics.ts';
 import type { AdapterAvailability, AdapterSearchContext, LeadRecord, SellerType } from '../types.ts';
 import { BaseSourceAdapter, registerChildProcess } from './baseAdapter.ts';
 
@@ -105,22 +105,6 @@ export class AvitoAdapter extends BaseSourceAdapter {
     const hasOfficial = diag.secretsStatus.avitoApiConfigured;
     const hasPythonSdk = diag.python.available && diag.python.modules.avito_sdk;
 
-    if (hasOfficial) {
-      return {
-        source: 'avito',
-        name: 'Avito',
-        status: 'connected',
-        mode: 'Avito Official OAuth2 API (server-side)',
-        license: this.license,
-        supportsProgress: true,
-        supportsCancel: true,
-        detail: 'AVITO_CLIENT_ID / AVITO_CLIENT_SECRET configured.',
-        limitations: [
-          'Official Avito API scopes depend on registered developer account permissions.',
-        ],
-      };
-    }
-
     if (hasPythonSdk) {
       return {
         source: 'avito',
@@ -138,22 +122,42 @@ export class AvitoAdapter extends BaseSourceAdapter {
       };
     }
 
+    if (hasOfficial) {
+      return {
+        source: 'avito',
+        name: 'Avito',
+        status: 'not_verified',
+        mode: 'Credentials saved (Official OAuth2 search API not implemented)',
+        license: this.license,
+        supportsProgress: false,
+        supportsCancel: true,
+        detail:
+          'AVITO_CLIENT_ID / AVITO_CLIENT_SECRET are stored, but official Avito OAuth2 API does not provide a public marketplace search endpoint for arbitrary B2B listings in this adapter.',
+        limitations: [
+          'Public HTTP check falls back to polite single-page access and stops cleanly on HTTP 403/429 or CAPTCHA.',
+          'For autonomous commercial listing search, install Python avito_sdk (MIT) or use OpenStreetMap / 2GIS / Yandex Maps.',
+        ],
+        instructions:
+          'Install Python avito_sdk (and Playwright if required by your environment) to enable the isolated Avito worker.',
+      };
+    }
+
     return {
       source: 'avito',
       name: 'Avito',
       status: 'not_verified',
-      mode: 'Polite Public Commercial Check (no avito-sdk Python package or API key)',
+      mode: 'Polite Public Commercial Check (no avito-sdk Python package)',
       license: this.license,
       supportsProgress: true,
       supportsCancel: true,
       detail:
-        'Neither AVITO_CLIENT_ID/SECRET nor Python avito_sdk package is installed. Public HTTP access is subject to Avito firewall/429.',
+        'Python avito_sdk package is not installed. Public HTTP access is subject to Avito firewall/429.',
       limitations: [
-        'Without API credentials, Avito blocks automated server HTTP requests with HTTP 403/429; LeadHunter does not bypass Avito protections.',
+        'Avito blocks automated server HTTP requests with HTTP 403/429; LeadHunter does not bypass Avito protections.',
         'Private individuals are never treated as confirmed organizations.',
       ],
       instructions:
-        'Configure AVITO_CLIENT_ID & AVITO_CLIENT_SECRET or install Python avito-sdk for commercial listing collection.',
+        'Install Python avito-sdk for commercial listing collection, or use OpenStreetMap / 2GIS / Yandex Maps.',
     };
   }
 
@@ -172,7 +176,7 @@ export class AvitoAdapter extends BaseSourceAdapter {
     ctx.onLog(`Avito polite HTTP commercial check: ${searchUrl}`);
 
     const res = await fetch(searchUrl, {
-      signal,
+      signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)]),
       headers: {
         'User-Agent': 'LeadHunterBot/1.0 (compliant B2B research)',
         Accept: 'text/html,application/json;q=0.9',
@@ -214,23 +218,28 @@ export class AvitoAdapter extends BaseSourceAdapter {
     if (!workerPath) {
       throw new Error('Avito Python worker script not found.');
     }
-    const pyBin = process.platform === 'win32' ? 'python' : 'python3';
-    ctx.onLog(`Running isolated avito-sdk Python worker for "${ctx.category || ctx.query}"...`);
+    const py = await findPythonExecutable();
+    if (!py) {
+      throw new Error('Python executable (python3/python/py) not found on PATH.');
+    }
+    const pyArgs =
+      py.bin === 'py'
+        ? ['-3', workerPath, '--query', ctx.category || ctx.query, '--city', ctx.city, '--limit', String(ctx.limit)]
+        : [workerPath, '--query', ctx.category || ctx.query, '--city', ctx.city, '--limit', String(ctx.limit)];
+    ctx.onLog(`Running isolated avito-sdk Python worker (${py.bin}) for "${ctx.category || ctx.query}"...`);
     return new Promise<LeadRecord[]>((resolve, reject) => {
-      const child = spawn(
-        pyBin,
-        [
-          workerPath,
-          '--query',
-          ctx.category || ctx.query,
-          '--city',
-          ctx.city,
-          '--limit',
-          String(ctx.limit),
-        ],
-        { stdio: ['ignore', 'pipe', 'pipe'] },
-      );
+      let settled = false;
+      const child = spawn(py.bin, pyArgs, { stdio: ['ignore', 'pipe', 'pipe'] });
       registerChildProcess(ctx.jobId, child);
+
+      const finish = (err: Error | null, rows?: LeadRecord[]) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        signal.removeEventListener('abort', onAbort);
+        if (err) reject(err);
+        else resolve(rows || []);
+      };
 
       let stdout = '';
       let stderr = '';
@@ -245,27 +254,29 @@ export class AvitoAdapter extends BaseSourceAdapter {
 
       const onAbort = () => {
         child.kill('SIGTERM');
-        reject(new Error('Avito search cancelled by user.'));
+        finish(new Error('Avito search cancelled by user.'));
       };
       signal.addEventListener('abort', onAbort, { once: true });
 
       const timer = setTimeout(() => {
         child.kill('SIGTERM');
-        reject(new Error('Avito Python worker timed out after 120s.'));
+        finish(new Error('Avito Python worker timed out after 120s.'));
       }, 120_000);
 
+      child.once('error', (spawnErr) => {
+        finish(new Error(`Failed to spawn Avito worker (${py.bin}): ${spawnErr.message}`));
+      });
+
       child.once('exit', (code) => {
-        clearTimeout(timer);
-        signal.removeEventListener('abort', onAbort);
         if (code !== 0) {
-          reject(new Error(`Avito worker failed (exit ${code}): ${stderr.slice(-300)}`));
+          finish(new Error(`Avito worker failed (exit ${code}): ${stderr.slice(-300)}`));
           return;
         }
         try {
           const rows = JSON.parse(stdout) as LeadRecord[];
-          resolve(Array.isArray(rows) ? rows : []);
+          finish(null, Array.isArray(rows) ? rows : []);
         } catch (err) {
-          reject(new Error(`Invalid JSON from Avito worker: ${err instanceof Error ? err.message : String(err)}`));
+          finish(new Error(`Invalid JSON from Avito worker: ${err instanceof Error ? err.message : String(err)}`));
         }
       });
     });

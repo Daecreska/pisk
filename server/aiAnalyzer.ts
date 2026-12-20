@@ -227,7 +227,11 @@ export async function listProviderModels(
       const key = getSecret(db, 'GROQ_API_KEY');
       if (key) {
         const res = await fetch('https://api.groq.com/openai/v1/models', {
-          headers: { Authorization: `Bearer ${key}` },
+          headers: {
+            Authorization: `Bearer ${key}`,
+            Accept: 'application/json',
+            'User-Agent': 'LeadHunter/1.0',
+          },
           signal: AbortSignal.timeout(5000),
         });
         if (res.ok) {
@@ -409,6 +413,8 @@ async function callSingleProviderJson(
       headers: {
         Authorization: `Bearer ${apiKey}`,
         'Content-Type': 'application/json',
+        Accept: 'application/json',
+        'User-Agent': 'LeadHunter/1.0',
       },
       body: JSON.stringify({
         model,
@@ -423,8 +429,16 @@ async function callSingleProviderJson(
     if (res.status === 429) {
       throw new AiServiceError(429, 'RATE_LIMIT', 'Достигнут лимит запросов Groq (429).');
     }
-    if (res.status === 401 || res.status === 403) {
-      throw new AiServiceError(401, 'API_KEY_MISSING', 'GROQ_API_KEY отклонён.');
+    if (res.status === 401) {
+      throw new AiServiceError(401, 'API_KEY_MISSING', 'GROQ_API_KEY отклонён (HTTP 401).');
+    }
+    if (res.status === 403) {
+      const errText = (await res.text().catch(() => '')).replace(/\s+/g, ' ').trim().slice(0, 180);
+      throw new AiServiceError(
+        403,
+        'UPSTREAM_ERROR',
+        `Groq вернул HTTP 403 (обычно блокировка по региону/IP или Cloudflare для Node.js-запросов).${errText ? ` ${errText}` : ''}`,
+      );
     }
     if (!res.ok) {
       const errText = await res.text();
@@ -1011,11 +1025,27 @@ export async function testAiProviderConnection(
       throw new AiServiceError(400, 'API_KEY_MISSING', 'GROQ_API_KEY не настроен.');
     }
     const res = await fetch('https://api.groq.com/openai/v1/models', {
-      headers: { Authorization: `Bearer ${apiKey}` },
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        Accept: 'application/json',
+        'User-Agent': 'LeadHunter/1.0',
+      },
       signal: AbortSignal.timeout(8000),
     });
     if (!res.ok) {
-      throw new AiServiceError(res.status, 'UPSTREAM_ERROR', `Groq API HTTP ${res.status}`);
+      const errText = (await res.text().catch(() => '')).replace(/\s+/g, ' ').trim().slice(0, 180);
+      if (res.status === 403) {
+        throw new AiServiceError(
+          403,
+          'UPSTREAM_ERROR',
+          `Groq вернул HTTP 403 (блокировка по региону/IP или Cloudflare).${errText ? ` ${errText}` : ''}`,
+        );
+      }
+      throw new AiServiceError(
+        res.status,
+        'UPSTREAM_ERROR',
+        `Groq API HTTP ${res.status}${errText ? `: ${errText}` : ''}`,
+      );
     }
     return { ok: true, provider: 'groq', model, message: `Groq API подключен (${model}).` };
   }

@@ -121,8 +121,10 @@ export function validateSecretFormatSync(keyName: SupportedSecretKey, rawValue: 
 
   switch (keyName) {
     case 'GEMINI_API_KEY':
-      if (!/^AIza[0-9A-Za-z_-]{20,}$/.test(clean)) {
-        throw new Error('GEMINI_API_KEY должен начинаться с "AIza" и содержать не менее 24 символов ASCII.');
+      if (!/^(?:AIza|AQ\.)[0-9A-Za-z._-]{20,}$/.test(clean)) {
+        throw new Error(
+          'GEMINI_API_KEY должен начинаться с "AIza" или "AQ." и содержать не менее 24 символов ASCII.',
+        );
       }
       break;
     case 'GROQ_API_KEY':
@@ -196,14 +198,31 @@ export async function verifySecretConnection(keyName: SupportedSecretKey, rawVal
     let res: Response;
     try {
       res = await fetch('https://api.groq.com/openai/v1/models', {
-        headers: { Authorization: `Bearer ${clean}` },
+        headers: {
+          Authorization: `Bearer ${clean}`,
+          Accept: 'application/json',
+          'User-Agent': 'LeadHunter/1.0',
+        },
         signal: AbortSignal.timeout(8000),
       });
     } catch (err) {
       throw new Error(`Не удалось проверить GROQ_API_KEY: ${err instanceof Error ? err.message : 'network error'}`);
     }
     if (!res.ok) {
-      throw new Error(`Groq отклонил API-ключ (HTTP ${res.status}). Проверьте правильность ключа.`);
+      const bodyText = (await res.text().catch(() => '')).replace(/\s+/g, ' ').trim();
+      const snippet = bodyText.slice(0, 180);
+      if (res.status === 403) {
+        const isCloudflare1010 = /1010|browser_signature_banned|cloudflare/i.test(bodyText);
+        const hint = isCloudflare1010
+          ? 'Блокировка Cloudflare / WAF (проверьте сеть, VPN/прокси или User-Agent).'
+          : 'HTTP 403 от Groq обычно означает блокировку по региону/IP (нужен прокси/VPN для Node.js-сервера, не только в браузере) или ограничение доступа у проекта.';
+        throw new Error(
+          `Groq вернул HTTP 403 (доступ запрещён). ${hint}${snippet ? ` Ответ: ${snippet}` : ''}`,
+        );
+      }
+      throw new Error(
+        `Groq отклонил API-ключ (HTTP ${res.status}). Проверьте правильность ключа.${snippet ? ` Ответ: ${snippet}` : ''}`,
+      );
     }
     return clean;
   }
@@ -227,15 +246,28 @@ export async function verifySecretConnection(keyName: SupportedSecretKey, rawVal
   if (keyName === 'GEMINI_API_KEY') {
     let res: Response;
     try {
-      res = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(clean)}`,
-        { signal: AbortSignal.timeout(8000) },
-      );
+      res = await fetch('https://generativelanguage.googleapis.com/v1beta/models', {
+        headers: {
+          'x-goog-api-key': clean,
+          Accept: 'application/json',
+          'User-Agent': 'LeadHunter/1.0',
+        },
+        signal: AbortSignal.timeout(8000),
+      });
     } catch (err) {
       throw new Error(`Не удалось проверить GEMINI_API_KEY: ${err instanceof Error ? err.message : 'network error'}`);
     }
     if (!res.ok) {
-      throw new Error(`Google Gemini отклонил API-ключ (HTTP ${res.status}). Проверьте правильность ключа.`);
+      const bodyText = (await res.text().catch(() => '')).replace(/\s+/g, ' ').trim();
+      const snippet = bodyText.slice(0, 180);
+      if (res.status === 403) {
+        throw new Error(
+          `Google Gemini вернул HTTP 403 (доступ запрещён). Проверьте доступность API для вашего региона/IP и права ключа в проекте.${snippet ? ` Ответ: ${snippet}` : ''}`,
+        );
+      }
+      throw new Error(
+        `Google Gemini отклонил API-ключ (HTTP ${res.status}). Проверьте правильность ключа.${snippet ? ` Ответ: ${snippet}` : ''}`,
+      );
     }
     return clean;
   }

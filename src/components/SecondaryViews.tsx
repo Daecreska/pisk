@@ -1090,7 +1090,7 @@ export const MarketIntelligenceView: React.FC<MarketIntelligenceViewProps> = ({
 type SettingsTab = 'ai_keys' | 'scoring' | 'automation' | 'database';
 
 const SECRET_META: Array<{ keyName: string; label: string; placeholder: string }> = [
-  { keyName: 'GEMINI_API_KEY', label: 'Google Gemini API Key', placeholder: 'AIza...' },
+  { keyName: 'GEMINI_API_KEY', label: 'Google Gemini API Key', placeholder: 'AIza... or AQ....' },
   { keyName: 'GROQ_API_KEY', label: 'Groq Cloud API Key', placeholder: 'gsk_...' },
   { keyName: 'OPENROUTER_API_KEY', label: 'OpenRouter API Key', placeholder: 'sk-or-v1-...' },
   { keyName: 'OLLAMA_BASE_URL', label: 'Ollama Base URL (Local)', placeholder: 'http://localhost:11434' },

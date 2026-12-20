@@ -799,6 +799,8 @@ test(
       await assert.rejects(() => validateSecretFormat('GROQ_API_KEY', 'gsk_with space 1234567890'), /ASCII/);
       await assert.rejects(() => validateSecretFormat('GEMINI_API_KEY', 'MY_GEMINI_API_KEY'), /плейсхолдера/);
       await assert.rejects(() => validateSecretFormat('GEMINI_API_KEY', 'bad-prefix-key-1234567890'), /AIza/);
+      const aqDummy = 'AQ.FakeSyntheticTestKey_0123456789abcdef';
+      assert.equal(await validateSecretFormat('GEMINI_API_KEY', aqDummy), aqDummy);
       await assert.rejects(
         () => validateSecretFormat('OUTBOUND_WEBHOOK_URL', 'http://127.0.0.1:9000/hook'),
         /Private or loopback/,

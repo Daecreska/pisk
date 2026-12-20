@@ -1689,6 +1689,11 @@ export async function startServer(
       for (const [keyName, verifiedClean] of verifiedEntries) {
         setEncryptedSecret(db, keyName, verifiedClean);
       }
+      try {
+        db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+      } catch {
+        // non-fatal if another connection holds a read lock
+      }
       resetProviderState();
       logActivity(db, 'info', 'security', 'Verified and encrypted secrets updated via Settings UI');
       res.json({ secrets: listSecretsStatus(db), providers: getProviderAvailability(db) });
@@ -1705,6 +1710,11 @@ export async function startServer(
         return;
       }
       deleteEncryptedSecret(db, keyName);
+      try {
+        db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+      } catch {
+        // non-fatal if another connection holds a read lock
+      }
       resetProviderState();
       res.json({ secrets: listSecretsStatus(db), providers: getProviderAvailability(db) });
     } catch (err) {
@@ -1935,6 +1945,11 @@ export async function startServer(
       httpServer.close();
     } catch {
       // ignore already closed
+    }
+    try {
+      db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+    } catch {
+      // ignore checkpoint error during shutdown
     }
     closeDb();
   };

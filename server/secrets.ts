@@ -34,6 +34,8 @@ export interface SecretStatusItem {
   masked: string;
   source: 'ui' | 'env' | 'none';
   updatedAt: string | null;
+  unreadable?: boolean;
+  error?: string;
 }
 
 const PLACEHOLDER_VALUES = new Set([
@@ -325,10 +327,11 @@ function resolveMasterKey(): Buffer {
   }
 
   if (fs.existsSync(keyPath)) {
-    const raw = fs.readFileSync(keyPath, 'utf-8').trim();
+    const raw = fs.readFileSync(keyPath, 'utf-8').replace(/^\uFEFF/, '').trim();
     if (/^[0-9a-fA-F]{64}$/.test(raw)) {
       return Buffer.from(raw, 'hex');
     }
+    console.warn(`[secrets] Existing master key file at ${path.basename(keyPath)} has invalid format; regenerating.`);
   }
 
   const generated = crypto.randomBytes(32);
@@ -466,6 +469,7 @@ export function getSecretStatus(db: DatabaseSync, keyName: SupportedSecretKey): 
     | { encrypted_value: string; iv: string; auth_tag: string; hint: string; updated_at: string }
     | undefined;
 
+  let unreadableError: string | null = null;
   if (row) {
     try {
       const decrypted = decryptValue({
@@ -482,8 +486,11 @@ export function getSecretStatus(db: DatabaseSync, keyName: SupportedSecretKey): 
           updatedAt: row.updated_at,
         };
       }
+      unreadableError = 'Stored key format is invalid; please re-enter it.';
     } catch {
-      // Legacy corrupted or invalid secret must not appear as valid green (ui)
+      // Legacy corrupted key or master key mismatch — surface explicitly instead of hiding as "Not set"
+      unreadableError =
+        'Saved key could not be decrypted (.master.key or BUILDLY_MASTER_KEY changed). Re-enter the key to replace it.';
     }
   }
 
@@ -495,6 +502,18 @@ export function getSecretStatus(db: DatabaseSync, keyName: SupportedSecretKey): 
       masked: maskSecret(envVal),
       source: 'env',
       updatedAt: null,
+    };
+  }
+
+  if (unreadableError) {
+    return {
+      keyName,
+      configured: false,
+      masked: row?.hint ?? '',
+      source: 'none',
+      updatedAt: row?.updated_at ?? null,
+      unreadable: true,
+      error: unreadableError,
     };
   }
 

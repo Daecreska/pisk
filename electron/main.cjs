@@ -34,6 +34,7 @@ async function bootApp() {
   process.env.LEADHUNTER_APP_ROOT = appRoot;
   process.env.LEADHUNTER_RESOURCES_DIR = resourcesDir;
   process.env.BUILDLY_DB_PATH = path.join(dataDir, 'buildly.db');
+  process.env.BUILDLY_MASTER_KEY_PATH = path.join(dataDir, '.master.key');
   process.env.LEADHUNTER_USER_ENV = path.join(userDataDir, '.env');
 
   const appMcp = path.join(appRoot, 'dist-server', 'geoleadscraper-mcp.mjs');

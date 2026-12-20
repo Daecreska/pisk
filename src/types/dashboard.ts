@@ -371,6 +371,8 @@ export interface SecretStatusItem {
   masked: string;
   source: 'ui' | 'env' | 'none';
   updatedAt: string | null;
+  unreadable?: boolean;
+  error?: string;
 }
 
 export interface SettingsPayload {

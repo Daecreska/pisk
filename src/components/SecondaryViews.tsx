@@ -1236,11 +1236,79 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     };
   }, [aiProvider]);
 
+  const buildSecretsPayload = (): Record<string, string> | null => {
+    const payload: Record<string, string> = {};
+    for (const [k, v] of Object.entries(secretDrafts)) {
+      const trimmed = v.trim();
+      if (!trimmed) continue;
+      if (k === 'OLLAMA_BASE_URL' || k === 'OUTBOUND_WEBHOOK_URL') {
+        try {
+          const parsed = new URL(trimmed);
+          if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+            setSavedMsg('');
+            setSettingsError(`${k}: допустимы только протоколы http:// и https://.`);
+            return null;
+          }
+        } catch {
+          setSavedMsg('');
+          setSettingsError(`${k}: введите корректный URL (например https://...).`);
+          return null;
+        }
+      } else if (/[^\x21-\x7E]/.test(trimmed)) {
+        setSavedMsg('');
+        setSettingsError(
+          `${k}: ключ должен содержать только латинские/ASCII символы без пробелов и кириллицы.`,
+        );
+        return null;
+      }
+      payload[k] = trimmed;
+    }
+    return payload;
+  };
+
+  const persistSecretPayload = async (payload: Record<string, string>): Promise<boolean> => {
+    if (Object.keys(payload).length === 0) return true;
+    setSavingSecrets(true);
+    try {
+      const res = await fetch('/api/settings/secrets', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ secrets: payload }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        secrets?: SecretStatusItem[];
+        error?: string;
+      };
+      if (!res.ok) {
+        setSettingsError(data.error || 'Не удалось проверить или сохранить API-ключи.');
+        return false;
+      }
+      setSecretsStatus(data.secrets ?? []);
+      setSecretDrafts({});
+      return true;
+    } catch (err) {
+      setSettingsError(err instanceof Error ? err.message : 'Ошибка сети при сохранении ключей.');
+      return false;
+    } finally {
+      setSavingSecrets(false);
+    }
+  };
+
   const handleSave = async (recalcAfter = false) => {
     setSaving(true);
     setSavedMsg('');
     setSettingsError('');
     try {
+      const pendingKeys = buildSecretsPayload();
+      if (pendingKeys === null) {
+        return;
+      }
+      const hasPendingKeys = Object.keys(pendingKeys).length > 0;
+      if (hasPendingKeys) {
+        const ok = await persistSecretPayload(pendingKeys);
+        if (!ok) return;
+      }
+
       await onSaveSettings({
         workspaceName,
         aiProvider,
@@ -1259,7 +1327,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       if (recalcAfter) {
         await onRecalculateAll();
       }
-      setSavedMsg(recalcAfter ? 'Настройки сохранены и все скоры пересчитаны' : 'Настройки сохранены в SQLite');
+      setSavedMsg(
+        recalcAfter
+          ? 'Настройки сохранены и все скоры пересчитаны'
+          : hasPendingKeys
+            ? 'Настройки и API-ключи сохранены и зашифрованы (AES-256-GCM)'
+            : 'Настройки сохранены в SQLite',
+      );
     } catch (err) {
       setSettingsError(err instanceof Error ? err.message : 'Не удалось сохранить настройки.');
     } finally {
@@ -1268,60 +1342,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   };
 
   const handleSaveSecrets = async () => {
-    const payload: Record<string, string> = {};
-    for (const [k, v] of Object.entries(secretDrafts)) {
-      const trimmed = v.trim();
-      if (!trimmed) continue;
-      if (k === 'OLLAMA_BASE_URL' || k === 'OUTBOUND_WEBHOOK_URL') {
-        try {
-          const parsed = new URL(trimmed);
-          if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-            setSavedMsg('');
-            setSettingsError(`${k}: допустимы только протоколы http:// и https://.`);
-            return;
-          }
-        } catch {
-          setSavedMsg('');
-          setSettingsError(`${k}: введите корректный URL (например https://...).`);
-          return;
-        }
-      } else if (/[^\x21-\x7E]/.test(trimmed)) {
-        setSavedMsg('');
-        setSettingsError(
-          `${k}: ключ должен содержать только латинские/ASCII символы без пробелов и кириллицы.`,
-        );
-        return;
-      }
-      payload[k] = trimmed;
-    }
-    if (Object.keys(payload).length === 0) return;
-
-    setSavingSecrets(true);
     setSavedMsg('');
     setSettingsError('');
-    try {
-      const res = await fetch('/api/settings/secrets', {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ secrets: payload }),
-      });
-      const data = (await res.json().catch(() => ({}))) as {
-        secrets?: SecretStatusItem[];
-        error?: string;
-      };
-      if (!res.ok) {
-        setSettingsError(data.error || 'Не удалось проверить или сохранить API-ключи.');
-        return;
-      }
-      setSecretsStatus(data.secrets ?? []);
-      setSecretDrafts({});
-      setSavedMsg('Ключи проверены, зашифрованы (AES-256-GCM) и сохранены на сервере');
-      await onSaveSettings({});
-    } catch (err) {
-      setSettingsError(err instanceof Error ? err.message : 'Ошибка сети при сохранении ключей.');
-    } finally {
-      setSavingSecrets(false);
-    }
+    const payload = buildSecretsPayload();
+    if (payload === null || Object.keys(payload).length === 0) return;
+    const ok = await persistSecretPayload(payload);
+    if (!ok) return;
+    setSavedMsg('Ключи проверены, зашифрованы (AES-256-GCM) и сохранены на сервере');
+    await onSaveSettings({});
   };
 
   const handleClearSecret = async (keyName: string) => {
@@ -1602,7 +1630,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   Encrypted API Keys Vault (AES-256-GCM)
                 </h2>
                 <p className="text-[11px] text-[#8E929B]">
-                  Сервер никогда не возвращает сохранённые ключи в открытом виде — только замаскированный статус.
+                  Сервер никогда не возвращает ключи в открытом виде — после сохранения поле ввода очищается, но статус справа остаётся зелёным. Вводить заново не нужно.
                 </p>
               </div>
               <button
@@ -1616,6 +1644,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               </button>
             </div>
 
+            {Object.values(secretDrafts).some((v) => v.trim().length > 0) && (
+              <div className="rounded-lg bg-[#F59E0B]/10 border border-[#F59E0B]/30 px-3 py-2 text-[11px] text-[#F59E0B] flex items-center gap-2">
+                <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                <span>
+                  Есть несохранённые ключи — нажмите «Save Keys» (или «Save Settings»), чтобы зашифровать и записать их в SQLite.
+                </span>
+              </div>
+            )}
+
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
               {SECRET_META.map((item) => {
                 const st = secretsStatus.find((s) => s.keyName === item.keyName);
@@ -1623,7 +1660,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 return (
                   <div
                     key={item.keyName}
-                    className="rounded-lg bg-[#141518] border border-[#262830] p-3 space-y-1.5 text-xs"
+                    className={`rounded-lg bg-[#141518] border p-3 space-y-1.5 text-xs ${
+                      st?.unreadable ? 'border-[#F59E0B]/50' : 'border-[#262830]'
+                    }`}
                   >
                     <div className="flex items-center justify-between gap-2">
                       <label htmlFor={`secret-${item.keyName}`} className="font-medium text-[#E4E4E7]">
@@ -1631,7 +1670,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       </label>
                       {st?.configured ? (
                         <span className="text-[11px] font-mono text-[#22C55E]">
-                          {st.masked} ({st.source})
+                          Saved · {st.masked} ({st.source})
+                        </span>
+                      ) : st?.unreadable ? (
+                        <span className="text-[11px] font-mono text-[#F59E0B]">
+                          Unreadable {st.masked ? `(${st.masked})` : ''}
                         </span>
                       ) : (
                         <span className="text-[11px] text-[#737782]">Not set</span>
@@ -1645,10 +1688,16 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                         onChange={(e) =>
                           setSecretDrafts((prev) => ({ ...prev, [item.keyName]: e.target.value }))
                         }
-                        placeholder={st?.configured ? `Configured (${st.masked}) — введите новый для замены` : item.placeholder}
+                        placeholder={
+                          st?.configured
+                            ? `Сохранён (${st.masked}) — введите новый только для замены`
+                            : st?.unreadable
+                              ? 'Не удалось расшифровать — введите ключ заново'
+                              : item.placeholder
+                        }
                         className="flex-1 h-8 rounded bg-[#1A1B1F] border border-[#2B2D35] px-2.5 text-xs text-[#F4F4F5] font-mono"
                       />
-                      {st?.source === 'ui' && (
+                      {(st?.source === 'ui' || st?.unreadable) && (
                         <button
                           type="button"
                           onClick={() => void handleClearSecret(item.keyName)}
@@ -1659,6 +1708,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                         </button>
                       )}
                     </div>
+                    {st?.unreadable && st.error && (
+                      <p className="text-[10px] text-[#F59E0B] leading-snug">{st.error}</p>
+                    )}
                   </div>
                 );
               })}

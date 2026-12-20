@@ -1902,7 +1902,7 @@ export async function startServer(
   }
 
   const targetPort = options.port ?? (Number(process.env.PORT) || 3000);
-  const targetHost = options.host ?? (process.env.HOST?.trim() || '127.0.0.1');
+  const targetHost = options.host ?? (process.env.HOST?.trim() || '0.0.0.0');
 
   const httpServer = await new Promise<Server>((resolve, reject) => {
     const srv = app.listen(targetPort, targetHost, () => resolve(srv));

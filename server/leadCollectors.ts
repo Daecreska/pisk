@@ -277,32 +277,202 @@ export function clearCityBoundsCache(): void {
   lastNominatimRequestAt = 0;
 }
 
+export const OVERPASS_ENDPOINTS = [
+  'https://overpass-api.de/api/interpreter',
+  'https://lz4.overpass-api.de/api/interpreter',
+  'https://overpass.kumi.systems/api/interpreter',
+  'https://overpass.private.coffee/api/interpreter',
+  'https://maps.mail.ru/osm/tools/overpass/api/interpreter',
+];
+
+function escapeOverpassRegex(input: string): string {
+  return input.replace(/[.*+?^${}()|[\]\\"]/g, '\\$&').trim();
+}
+
+function clampSearchBounds(bounds: CityBounds, maxSpanDeg = 0.5): CityBounds {
+  const latSpan = bounds.north - bounds.south;
+  const lonSpan = bounds.east - bounds.west;
+  if (latSpan <= maxSpanDeg && lonSpan <= maxSpanDeg) {
+    return bounds;
+  }
+  return {
+    ...bounds,
+    ...boundsFromPoint(bounds.lat, bounds.lon, 0.16, 0.2),
+  };
+}
+
+async function fallbackCollectViaNominatim(
+  city: string,
+  category: string,
+  bounds: CityBounds,
+  tags: Array<[string, string]>,
+  cap: number,
+): Promise<Array<Record<string, unknown>>> {
+  const viewbox = `${bounds.west},${bounds.north},${bounds.east},${bounds.south}`;
+  const queries = tags.length > 0 ? tags.map(([k, v]) => `[${k}=${v}]`) : [category];
+  const collected: Array<Record<string, unknown>> = [];
+  const seen = new Set<string>();
+
+  for (const qText of queries) {
+    if (collected.length >= cap) break;
+    try {
+      await waitForNominatimSlot();
+      const url = new URL('https://nominatim.openstreetmap.org/search');
+      url.searchParams.set('q', qText);
+      url.searchParams.set('viewbox', viewbox);
+      url.searchParams.set('bounded', '1');
+      url.searchParams.set('format', 'jsonv2');
+      url.searchParams.set('addressdetails', '1');
+      url.searchParams.set('extratags', '1');
+      url.searchParams.set('namedetails', '1');
+      url.searchParams.set('limit', String(Math.min(40, cap - collected.length + 10)));
+
+      const res = await fetch(url, {
+        signal: AbortSignal.timeout(12_000),
+        headers: {
+          'User-Agent': OSM_USER_AGENT,
+          Accept: 'application/json',
+          'Accept-Language': 'ru,en',
+        },
+      });
+      if (!res.ok) continue;
+      const items = (await res.json()) as Array<{
+        osm_type?: string;
+        osm_id?: number;
+        name?: string;
+        namedetails?: Record<string, string>;
+        lat?: string;
+        lon?: string;
+        address?: Record<string, string>;
+        extratags?: Record<string, string>;
+      }>;
+      for (const item of items) {
+        if (collected.length >= cap) break;
+        const name = (item.name || item.namedetails?.name || item.namedetails?.['name:ru'] || '').trim();
+        if (!name) continue;
+        const osmType =
+          item.osm_type === 'node' || item.osm_type === 'way' || item.osm_type === 'relation'
+            ? item.osm_type
+            : 'node';
+        const placeId = item.osm_id ? `osm_${osmType}_${item.osm_id}` : `osm_nom_${name}`;
+        if (seen.has(placeId)) continue;
+        seen.add(placeId);
+        const t = item.extratags ?? {};
+        const street = [item.address?.road, item.address?.house_number].filter(Boolean).join(' ');
+        const cityName = item.address?.city || item.address?.town || city;
+        collected.push({
+          place_id: placeId,
+          title: name,
+          categories: category,
+          address: street || cityName,
+          municipality: cityName,
+          phone: t.phone || t['contact:phone'] || t['contact:mobile'] || null,
+          email: t.email || t['contact:email'] || null,
+          website: t.website || t['contact:website'] || t.url || '',
+          opening_hours: t.opening_hours || null,
+          latitude: item.lat ? Number(item.lat) : null,
+          longitude: item.lon ? Number(item.lon) : null,
+          socials: t['contact:instagram'] || t['contact:telegram'] || t['contact:vk'] || null,
+          maps_url: item.osm_id ? `https://www.openstreetmap.org/${osmType}/${item.osm_id}` : null,
+        });
+      }
+    } catch {
+      // try next tag or Photon fallback
+    }
+  }
+  return collected;
+}
+
+async function fallbackCollectViaPhoton(
+  city: string,
+  category: string,
+  bounds: CityBounds,
+  cap: number,
+): Promise<Array<Record<string, unknown>>> {
+  try {
+    const photonUrl = new URL('https://photon.komoot.io/api/');
+    photonUrl.searchParams.set('q', `${category} ${city}`.trim());
+    photonUrl.searchParams.set('limit', String(Math.min(30, cap)));
+    photonUrl.searchParams.set('lat', String(bounds.lat));
+    photonUrl.searchParams.set('lon', String(bounds.lon));
+    const res = await fetch(photonUrl, {
+      signal: AbortSignal.timeout(10_000),
+      headers: { 'User-Agent': OSM_USER_AGENT, Accept: 'application/json' },
+    });
+    if (!res.ok) return [];
+    const data = (await res.json()) as {
+      features?: Array<{
+        geometry?: { coordinates?: [number, number] };
+        properties?: {
+          osm_type?: string;
+          osm_id?: number;
+          name?: string;
+          street?: string;
+          housenumber?: string;
+          city?: string;
+        };
+      }>;
+    };
+    const out: Array<Record<string, unknown>> = [];
+    const seen = new Set<string>();
+    for (const f of data.features ?? []) {
+      if (out.length >= cap) break;
+      const p = f.properties;
+      const name = p?.name?.trim();
+      if (!name) continue;
+      const osmType =
+        p?.osm_type === 'N' ? 'node' : p?.osm_type === 'W' ? 'way' : p?.osm_type === 'R' ? 'relation' : 'node';
+      const placeId = p?.osm_id ? `osm_${osmType}_${p.osm_id}` : `osm_photon_${name}`;
+      if (seen.has(placeId)) continue;
+      seen.add(placeId);
+      const street = [p?.street, p?.housenumber].filter(Boolean).join(' ');
+      const coords = f.geometry?.coordinates;
+      out.push({
+        place_id: placeId,
+        title: name,
+        categories: category,
+        address: street || p?.city || city,
+        municipality: p?.city || city,
+        phone: null,
+        email: null,
+        website: '',
+        opening_hours: null,
+        latitude: coords && coords.length === 2 ? coords[1] : null,
+        longitude: coords && coords.length === 2 ? coords[0] : null,
+        socials: null,
+        maps_url: p?.osm_id ? `https://www.openstreetmap.org/${osmType}/${p.osm_id}` : null,
+      });
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
 export async function collectFromOverpassOsm(
   city: string,
   category: string,
   limit = 50,
 ): Promise<Array<Record<string, unknown>>> {
-  const bounds = await geocodeCityBounds(city);
+  const rawBounds = await geocodeCityBounds(city);
+  const bounds = clampSearchBounds(rawBounds);
   const bbox = `${bounds.south},${bounds.west},${bounds.north},${bounds.east}`;
   const tags = resolveOsmTagFilters(category);
   const cap = Math.min(Math.max(1, limit), 200);
 
   const clauses: string[] = [];
   for (const [k, v] of tags) {
-    clauses.push(`node["${k}"="${v}"](${bbox});`);
-    clauses.push(`way["${k}"="${v}"](${bbox});`);
+    clauses.push(`nwr["${k}"="${v}"]["name"](${bbox});`);
   }
   if (clauses.length === 0) {
-    const safeRegex = category.replace(/["\\]/g, '').trim();
-    clauses.push(`node["name"~"${safeRegex}",i](${bbox});`);
-    clauses.push(`way["name"~"${safeRegex}",i](${bbox});`);
+    const safeRegex = escapeOverpassRegex(category);
+    if (!safeRegex) {
+      throw new Error('Укажите непустую категорию для поиска.');
+    }
+    clauses.push(`nwr["name"~"${safeRegex}",i](${bbox});`);
   }
 
-  const ql = `[out:json][timeout:25];(${clauses.join('')});out center ${cap};`;
-  const endpoints = [
-    'https://overpass-api.de/api/interpreter',
-    'https://maps.mail.ru/osm/tools/overpass/api/interpreter',
-  ];
+  const ql = `[out:json][timeout:18];(${clauses.join('')});out center ${cap};`;
   let json: {
     elements?: Array<{
       type: string;
@@ -313,22 +483,24 @@ export async function collectFromOverpassOsm(
       tags?: Record<string, string>;
     }>;
   } | null = null;
-  let lastError: string | null = null;
+  const mirrorErrors: string[] = [];
 
-  for (const endpoint of endpoints) {
+  for (const endpoint of OVERPASS_ENDPOINTS) {
+    const host = new URL(endpoint).hostname;
     try {
       const res = await fetch(endpoint, {
         method: 'POST',
-        signal: AbortSignal.timeout(25000),
+        signal: AbortSignal.timeout(20_000),
         headers: {
           'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8',
-          'User-Agent': 'LeadHunter/2.0 (headless-lead-collector)',
+          'User-Agent': OSM_USER_AGENT,
+          Accept: 'application/json',
         },
         body: `data=${encodeURIComponent(ql)}`,
       });
       const text = await res.text();
       if (!res.ok || !text.trim().startsWith('{')) {
-        lastError = `${endpoint} returned HTTP ${res.status}`;
+        mirrorErrors.push(`${host}: HTTP ${res.status}`);
         continue;
       }
       const parsed = JSON.parse(text) as {
@@ -346,39 +518,57 @@ export async function collectFromOverpassOsm(
         break;
       }
     } catch (err) {
-      lastError = err instanceof Error ? err.message : String(err);
+      mirrorErrors.push(`${host}: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
-  if (!json) {
-    throw new Error(`Overpass API failed across mirrors: ${lastError || 'unknown error'}`);
+
+  if (json && (json.elements?.length ?? 0) > 0) {
+    return json.elements!
+      .filter((el) => Boolean(el.tags?.name))
+      .slice(0, cap)
+      .map((el) => {
+        const t = el.tags ?? {};
+        const street = [t['addr:street'], t['addr:housenumber']].filter(Boolean).join(' ');
+        const address = t['addr:full'] || street || city;
+        const lat = el.lat ?? el.center?.lat ?? null;
+        const lon = el.lon ?? el.center?.lon ?? null;
+        return {
+          place_id: `osm_${el.type}_${el.id}`,
+          title: t.name,
+          categories: category,
+          address,
+          municipality: t['addr:city'] || city,
+          phone: t.phone || t['contact:phone'] || null,
+          email: t.email || t['contact:email'] || null,
+          website: t.website || t['contact:website'] || t.url || '',
+          opening_hours: t.opening_hours || null,
+          latitude: lat,
+          longitude: lon,
+          socials: t['contact:instagram'] || t['contact:telegram'] || t['contact:vk'] || null,
+          maps_url: `https://www.openstreetmap.org/${el.type}/${el.id}`,
+        };
+      });
   }
 
-  const elements = json.elements ?? [];
-  return elements
-    .filter((el) => Boolean(el.tags?.name))
-    .slice(0, cap)
-    .map((el) => {
-      const t = el.tags ?? {};
-      const street = [t['addr:street'], t['addr:housenumber']].filter(Boolean).join(' ');
-      const address = t['addr:full'] || street || city;
-      const lat = el.lat ?? el.center?.lat ?? null;
-      const lon = el.lon ?? el.center?.lon ?? null;
-      return {
-        place_id: `osm_${el.type}_${el.id}`,
-        title: t.name,
-        categories: category,
-        address,
-        municipality: t['addr:city'] || city,
-        phone: t.phone || t['contact:phone'] || null,
-        email: t.email || t['contact:email'] || null,
-        website: t.website || t['contact:website'] || t.url || '',
-        opening_hours: t.opening_hours || null,
-        latitude: lat,
-        longitude: lon,
-        socials: t['contact:instagram'] || t['contact:telegram'] || t['contact:vk'] || null,
-        maps_url: `https://www.openstreetmap.org/${el.type}/${el.id}`,
-      };
-    });
+  // Fallback 1: Nominatim bounded tag search (reliable when Overpass mirrors return 504/429)
+  const nomFallback = await fallbackCollectViaNominatim(city, category, bounds, tags, cap);
+  if (nomFallback.length > 0) {
+    return nomFallback;
+  }
+
+  // Fallback 2: Photon Komoot search
+  const photonFallback = await fallbackCollectViaPhoton(city, category, bounds, cap);
+  if (photonFallback.length > 0) {
+    return photonFallback;
+  }
+
+  if (json) {
+    return [];
+  }
+
+  throw new Error(
+    `Overpass API failed across mirrors (${mirrorErrors.join('; ') || 'unknown error'}). Nominatim/Photon fallbacks also returned 0 results.`,
+  );
 }
 
 export async function collectFromSerperMaps(

@@ -6,7 +6,7 @@
  * ZERO API keys, ZERO Chrome/Brave extensions, and ZERO external GeoLeadScraper backend.
  */
 import type { DatabaseSync } from 'node:sqlite';
-import { geocodeCityBounds } from '../../leadCollectors.ts';
+import { geocodeCityBounds, OVERPASS_ENDPOINTS } from '../../leadCollectors.ts';
 import type { AdapterAvailability, AdapterSearchContext, LeadRecord } from '../types.ts';
 import { BaseSourceAdapter } from './baseAdapter.ts';
 
@@ -46,11 +46,6 @@ interface PhotonFeature {
     osm_value?: string;
   };
 }
-
-const OVERPASS_ENDPOINTS = [
-  'https://overpass-api.de/api/interpreter',
-  'https://maps.mail.ru/osm/tools/overpass/api/interpreter',
-];
 
 const USER_AGENT = 'LeadHunterDesktop/1.0 (B2B OpenStreetMap lookup)';
 
@@ -431,7 +426,8 @@ export class OpenStreetMapAdapter extends BaseSourceAdapter {
     // Phase 2: Overpass API if we still need more leads and have a bounding box + tag clauses
     if (collected.length < targetLimit && areaFilter && mapping && mapping.overpassClauses.length > 0) {
       const clause = mapping.overpassClauses[0];
-      const overpassQuery = `[out:json][timeout:12];nwr${clause}${areaFilter};out center ${targetLimit};`;
+      const nameFilter = clause.includes('["name"]') ? '' : '["name"]';
+      const overpassQuery = `[out:json][timeout:14];nwr${clause}${nameFilter}${areaFilter};out center ${targetLimit};`;
 
       for (const endpoint of OVERPASS_ENDPOINTS) {
         if (signal.aborted) throw new Error('Search cancelled by user.');

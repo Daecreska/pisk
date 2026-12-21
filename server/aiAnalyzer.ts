@@ -595,6 +595,21 @@ async function executeWithFailover(
     : new AiServiceError(502, 'UPSTREAM_ERROR', 'All configured AI providers failed.');
 }
 
+export async function generateStructuredJsonWithAi(
+  db: DatabaseSync,
+  systemPrompt: string,
+  userPrompt: string,
+  requestedProvider?: AiProvider,
+): Promise<{ provider: ConcreteAiProvider; model: string; json: unknown }> {
+  const savedProvider = getSetting(db, 'ai_provider', 'auto');
+  const provider: AiProvider =
+    requestedProvider ||
+    (['auto', 'gemini', 'groq', 'openrouter', 'ollama'].includes(savedProvider)
+      ? (savedProvider as AiProvider)
+      : 'auto');
+  return executeWithFailover(db, provider, undefined, systemPrompt, userPrompt);
+}
+
 export async function runRealAiAnalysis(
   db: DatabaseSync,
   businessId: number,

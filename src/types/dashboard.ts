@@ -7,6 +7,7 @@ export type NavSection =
   | 'website-audit'
   | 'ai-analysis'
   | 'crm'
+  | 'outreach'
   | 'automation'
   | 'search-history'
   | 'reports'

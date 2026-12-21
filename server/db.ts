@@ -391,12 +391,179 @@ export function getDb(): DatabaseSync {
       created_at TEXT NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS mail_accounts (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      label TEXT NOT NULL DEFAULT '',
+      email TEXT NOT NULL UNIQUE,
+      display_name TEXT NOT NULL DEFAULT '',
+      provider TEXT NOT NULL DEFAULT 'gmail',
+      smtp_host TEXT NOT NULL,
+      smtp_port INTEGER NOT NULL DEFAULT 465,
+      smtp_secure INTEGER NOT NULL DEFAULT 1,
+      imap_host TEXT NOT NULL,
+      imap_port INTEGER NOT NULL DEFAULT 993,
+      imap_secure INTEGER NOT NULL DEFAULT 1,
+      auth_user TEXT NOT NULL,
+      password_encrypted TEXT NOT NULL,
+      password_iv TEXT NOT NULL,
+      password_auth_tag TEXT NOT NULL,
+      password_hint TEXT NOT NULL,
+      daily_limit INTEGER NOT NULL DEFAULT 20,
+      warmup_enabled INTEGER NOT NULL DEFAULT 1,
+      warmup_started_at TEXT NOT NULL,
+      min_delay_sec INTEGER NOT NULL DEFAULT 90,
+      status TEXT NOT NULL DEFAULT 'active',
+      cooldown_until TEXT,
+      last_error TEXT,
+      last_sent_at TEXT,
+      last_smtp_check_at TEXT,
+      last_imap_check_at TEXT,
+      last_imap_uid INTEGER NOT NULL DEFAULT 0,
+      imap_uid_validity TEXT,
+      sent_total INTEGER NOT NULL DEFAULT 0,
+      replies_total INTEGER NOT NULL DEFAULT 0,
+      bounces_total INTEGER NOT NULL DEFAULT 0,
+      opens_total INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS email_campaigns (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'draft',
+      filters_json TEXT NOT NULL DEFAULT '{}',
+      steps_json TEXT NOT NULL,
+      sender_signature TEXT NOT NULL DEFAULT '',
+      schedule_timezone TEXT NOT NULL DEFAULT 'Europe/Minsk',
+      send_window_start TEXT NOT NULL DEFAULT '09:30',
+      send_window_end TEXT NOT NULL DEFAULT '17:30',
+      skip_weekends INTEGER NOT NULL DEFAULT 1,
+      max_per_domain_days INTEGER NOT NULL DEFAULT 7,
+      notify_tg_mode TEXT NOT NULL DEFAULT 'digest',
+      open_tracking_enabled INTEGER NOT NULL DEFAULT 0,
+      total_enrolled INTEGER NOT NULL DEFAULT 0,
+      sent_count INTEGER NOT NULL DEFAULT 0,
+      opened_count INTEGER NOT NULL DEFAULT 0,
+      replied_count INTEGER NOT NULL DEFAULT 0,
+      bounced_count INTEGER NOT NULL DEFAULT 0,
+      failed_count INTEGER NOT NULL DEFAULT 0,
+      opt_out_count INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL,
+      started_at TEXT,
+      finished_at TEXT,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS email_campaign_enrollments (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      campaign_id INTEGER NOT NULL REFERENCES email_campaigns(id) ON DELETE CASCADE,
+      business_id INTEGER NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
+      to_email TEXT NOT NULL,
+      to_domain TEXT NOT NULL,
+      assigned_account_id INTEGER REFERENCES mail_accounts(id) ON DELETE SET NULL,
+      current_step INTEGER NOT NULL DEFAULT 0,
+      next_step_number INTEGER NOT NULL DEFAULT 1,
+      next_send_at TEXT,
+      root_message_id TEXT,
+      root_subject TEXT,
+      status TEXT NOT NULL DEFAULT 'pending',
+      last_error TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      UNIQUE(campaign_id, business_id)
+    );
+
+    CREATE TABLE IF NOT EXISTS email_outreach_messages (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      campaign_id INTEGER REFERENCES email_campaigns(id) ON DELETE SET NULL,
+      enrollment_id INTEGER REFERENCES email_campaign_enrollments(id) ON DELETE SET NULL,
+      business_id INTEGER NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
+      account_id INTEGER REFERENCES mail_accounts(id) ON DELETE SET NULL,
+      from_email TEXT NOT NULL,
+      to_email TEXT NOT NULL,
+      to_domain TEXT NOT NULL,
+      step_number INTEGER NOT NULL DEFAULT 1,
+      subject TEXT NOT NULL,
+      body_text TEXT NOT NULL,
+      body_html TEXT,
+      smtp_message_id TEXT,
+      in_reply_to TEXT,
+      references_header TEXT,
+      tracking_token TEXT UNIQUE,
+      status TEXT NOT NULL DEFAULT 'queued',
+      attempt_count INTEGER NOT NULL DEFAULT 0,
+      error_message TEXT,
+      sent_at TEXT,
+      opened_at TEXT,
+      open_count INTEGER NOT NULL DEFAULT 0,
+      first_open_ua TEXT,
+      replied_at TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS email_outreach_replies (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      account_id INTEGER NOT NULL REFERENCES mail_accounts(id) ON DELETE CASCADE,
+      business_id INTEGER REFERENCES businesses(id) ON DELETE SET NULL,
+      campaign_id INTEGER REFERENCES email_campaigns(id) ON DELETE SET NULL,
+      enrollment_id INTEGER REFERENCES email_campaign_enrollments(id) ON DELETE SET NULL,
+      original_message_id INTEGER REFERENCES email_outreach_messages(id) ON DELETE SET NULL,
+      imap_uid INTEGER,
+      message_id_header TEXT,
+      in_reply_to_header TEXT,
+      references_header TEXT,
+      from_email TEXT NOT NULL,
+      from_name TEXT NOT NULL DEFAULT '',
+      to_email TEXT NOT NULL,
+      subject TEXT NOT NULL,
+      snippet TEXT NOT NULL,
+      full_text TEXT NOT NULL,
+      classification TEXT NOT NULL DEFAULT 'human_reply',
+      intent TEXT NOT NULL DEFAULT 'unknown',
+      ai_summary TEXT,
+      ai_suggested_reply TEXT,
+      is_handled INTEGER NOT NULL DEFAULT 0,
+      telegram_notified INTEGER NOT NULL DEFAULT 0,
+      telegram_message_id INTEGER,
+      received_at TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      UNIQUE(account_id, message_id_header)
+    );
+
+    CREATE TABLE IF NOT EXISTS email_stop_list (
+      email TEXT PRIMARY KEY,
+      domain TEXT,
+      reason TEXT NOT NULL,
+      source_business_id INTEGER,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS email_mx_cache (
+      domain TEXT PRIMARY KEY,
+      has_mx INTEGER NOT NULL,
+      mx_records_json TEXT NOT NULL DEFAULT '[]',
+      error_message TEXT,
+      checked_at TEXT NOT NULL
+    );
+
     CREATE INDEX IF NOT EXISTS idx_task_queue_status_run ON task_queue(status, run_after);
     CREATE INDEX IF NOT EXISTS idx_contacts_business ON contacts(business_id);
     CREATE INDEX IF NOT EXISTS idx_crm_interactions_business ON crm_interactions(business_id);
     CREATE INDEX IF NOT EXISTS idx_activity_logs_created ON activity_logs(id DESC);
     CREATE INDEX IF NOT EXISTS idx_source_jobs_batch ON source_jobs(batch_id);
     CREATE INDEX IF NOT EXISTS idx_business_sources_biz ON business_sources(business_id);
+
+    CREATE INDEX IF NOT EXISTS idx_outreach_msg_status_sent ON email_outreach_messages(status, sent_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_outreach_msg_to_status ON email_outreach_messages(to_email, status);
+    CREATE INDEX IF NOT EXISTS idx_outreach_msg_account_sent ON email_outreach_messages(account_id, sent_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_outreach_msg_smtp_id ON email_outreach_messages(smtp_message_id);
+    CREATE INDEX IF NOT EXISTS idx_outreach_msg_track_token ON email_outreach_messages(tracking_token);
+    CREATE INDEX IF NOT EXISTS idx_outreach_enroll_status_next ON email_campaign_enrollments(status, next_send_at);
+    CREATE INDEX IF NOT EXISTS idx_outreach_enroll_domain_status ON email_campaign_enrollments(to_domain, status);
+    CREATE INDEX IF NOT EXISTS idx_outreach_replies_class_recv ON email_outreach_replies(classification, received_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_outreach_replies_biz ON email_outreach_replies(business_id);
   `);
 
   // Safe migrations for existing data/buildly.db files

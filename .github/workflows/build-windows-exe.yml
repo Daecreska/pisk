@@ -27,7 +27,7 @@ jobs:
           node-version: '22'
 
       - name: Install dependencies
-        run: npm install --no-audit --no-fund
+        run: npm install --legacy-peer-deps --no-audit --no-fund
 
       - name: Verify Electron runtime binary
         shell: pwsh
@@ -43,9 +43,9 @@ jobs:
       - name: TypeScript lint check
         run: npm run lint
 
-      - name: Run backend tests
-        timeout-minutes: 3
-        run: npx tsx --test src/utils/backend.test.ts
+      - name: Run backend and outreach tests
+        timeout-minutes: 5
+        run: npx tsx --test src/utils/backend.test.ts src/utils/outreach.test.ts
 
       - name: Build frontend and bundled server
         run: npm run build:desktop

@@ -27,12 +27,20 @@ try {
     '/api/search/sources',
     '/api/export/xlsx',
     '/api/export/pdf',
+    '/api/outreach/overview',
+    '/api/outreach/accounts',
+    '/api/outreach/campaigns',
+    '/api/outreach/settings',
+    '/api/outreach/track/open/000000000000000000000000.gif',
     '/',
   ];
   for (const endpoint of checks) {
     const res = await fetch(`${base}${endpoint}`);
     if (!res.ok) {
       throw new Error(`Smoke check failed for ${endpoint}: HTTP ${res.status}`);
+    }
+    if (endpoint.endsWith('.gif') && !res.headers.get('content-type')?.includes('image/gif')) {
+      throw new Error(`Smoke check failed for ${endpoint}: unexpected content-type ${res.headers.get('content-type')}`);
     }
   }
   handle.shutdown();

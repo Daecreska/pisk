@@ -75,6 +75,10 @@ import {
   stopWorker,
   type TaskType,
 } from './server/worker.ts';
+import { startImapListener, stopImapListener } from './server/outreach/imapListener.ts';
+import { registerOutreachRoutes } from './server/outreach/routes.ts';
+import { startSenderEngine, stopSenderEngine } from './server/outreach/senderEngine.ts';
+import { startTelegramBotPolling, stopTelegramBotPolling } from './server/outreach/telegramBot.ts';
 
 loadEnvFiles();
 
@@ -146,6 +150,21 @@ export async function startServer(
   await engine.initialize();
   startWorker(db);
   startScheduler(db);
+  try {
+    startSenderEngine(db);
+  } catch (err) {
+    console.warn('[Outreach Sender] Failed to start:', err instanceof Error ? err.message : err);
+  }
+  try {
+    startImapListener(db);
+  } catch (err) {
+    console.warn('[Outreach IMAP] Failed to start:', err instanceof Error ? err.message : err);
+  }
+  try {
+    startTelegramBotPolling(db);
+  } catch (err) {
+    console.warn('[Outreach Telegram] Failed to start:', err instanceof Error ? err.message : err);
+  }
 
   // Dashboard aggregated SQLite metrics
   app.get('/api/dashboard', (_req, res) => {
@@ -1881,6 +1900,8 @@ export async function startServer(
     }
   });
 
+  registerOutreachRoutes(app, db);
+
   app.all('/api/*', (_req, res) => {
     res.status(404).json({ error: 'API route not found.' });
   });
@@ -1929,6 +1950,9 @@ export async function startServer(
     engine.shutdown();
     stopScheduler();
     stopWorker();
+    stopSenderEngine();
+    stopImapListener();
+    stopTelegramBotPolling();
     if (viteServer) {
       const toClose = viteServer;
       viteServer = null;

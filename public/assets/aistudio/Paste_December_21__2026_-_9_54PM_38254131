@@ -1,0 +1,529 @@
+# MASTER PROMPT — LeadHunter: Multi-Mailbox Outreach Engine, IMAP Reply Listener, Tracking & Telegram Command Center
+
+Ты выступаешь в роли команды Senior TypeScript / Node.js / Electron / SQLite / React Engineers и Software Architect.
+Твоя задача — **без сокращений, без заглушек и без TODO** спроектировать, реализовать, протестировать и проверить сборку полноценного модуля **Multi-Mailbox Email Outreach + IMAP Reply Listener + Optional Open Tracking + Unified Inbox + Two-Way Telegram Command Center** прямо внутри существующего проекта **LeadHunter (`pisk-main`)**.
+
+Не генерируй демо-сайты / beta-сайты (этот этап отложен). Сфокусируйся на максимально надёжной, умной, прозрачной и готовой к коммерческой работе системе исходящей рассылки, отслеживания, обработки ответов и аналитики.
+
+---
+
+## 0. ОБЯЗАТЕЛЬНЫЙ АУДИТ ПЕРЕД НАЧАЛОМ РАБОТЫ
+
+Перед тем как менять файлы, изучи реальное содержимое следующих файлов проекта и соблюдай все существующие соглашения:
+- `package.json` (`"type": "module"`, `"build:server"` использует `esbuild --bundle --platform=node --format=esm --packages=external`, `"lint": "tsc --noEmit"`, `"build:desktop": "vite build && npm run build:server"`)
+- `tsconfig.json` (`allowImportingTsExtensions: true` — импорты локальных `.ts` модулей на сервере используют расширение `.ts`)
+- `electron-builder.yml` (`asar: false`) и `electron/main.cjs` (переменные `BUILDLY_DB_PATH`, `BUILDLY_MASTER_KEY_PATH`, `LEADHUNTER_USER_ENV`, `LEADHUNTER_EMBEDDED`)
+- `server.ts` (`startServer`, `shutdown`, `ALLOWED_CRM_STAGES`, `app.all('/api/*', ...)`)
+- `server/db.ts` (`node:sqlite` `DatabaseSync`, WAL mode, `ensureColumn`, `logActivity`, таблицы `businesses`, `website_audits`, `ai_analyses`, `crm_records` с `UNIQUE(business_id)`, `crm_interactions` с `crm_id`, `business_id`, `channel`, `direction`, `summary`, `outcome`, `payload`, `created_at`, `app_settings`, `encrypted_secrets`, `task_queue`, `activity_logs`)
+- `server/secrets.ts` (`encryptValue`, `decryptValue`, `maskSecret`, `getSecret`, `SUPPORTED_SECRET_KEYS`, `validateSecretFormatSync`)
+- `server/queries.ts` (`getSetting`, `setSetting`)
+- `server/worker.ts` (`sendTelegramAlert(db, message)`)
+- `server/aiAnalyzer.ts` (поддержка провайдеров `auto | gemini | groq | openrouter | ollama`, существующая проверка доступности — не ломай её!)
+- `server/auditor.ts` (`validatePublicHttpUrl`)
+- `src/types/dashboard.ts` (`NavSection`, `CrmStage`)
+- `src/components/Sidebar.tsx` (`navItems`)
+- `src/components/SecondaryViews.tsx` (`SettingsView`, `SECRET_META`, `CRM_STAGES`)
+- `src/App.tsx`
+- `src/utils/backend.test.ts` (`node:test`, `node:assert/strict`, `withTempDb`)
+
+### Жёсткие ограничения проекта и безопасности
+1. **НЕ удаляй и НЕ сбрасывай существующие таблицы и данные SQLite.** Используй только `CREATE TABLE IF NOT EXISTS` и безопасный `ensureColumn()`.
+2. **НЕ ломай существующие тесты и функции** (`npm run lint`, существующие тесты в `src/utils/backend.test.ts`, `npm run build:desktop`).
+3. **НЕ реализуй серые/нелегальные механики обхода защиты** (никаких прокси-ферм на ящик, подмены TLS/fingerprint, фейковых аккаунтов, авто-прогрева через спам-боты, обхода CAPTCHA или обхода лимитов Google). Реализуй **легитимный Multi-Mailbox Sender Pool** с прозрачными лимитами, warmup ramp-up, опциональной отпиской (`List-Unsubscribe`), проверкой MX, окном рабочих часов, мгновенным стоп-листом и честным предупреждением в UI о правилах Gmail / Google Workspace / пользовательских доменов с SPF/DKIM/DMARC.
+4. **Все пароли и токены** шифруются через существующий `encryptValue()` / `decryptValue()` (AES-256-GCM из `server/secrets.ts`). НИКОГДА не возвращай открытый пароль во frontend, НИКОГДА не пиши пароли/токены в логи, SQLite plaintext или CSV-экспорт.
+5. **Все пользовательские/внешние HTML-данные писем (входящие ответы)** должны безопасно экранироваться и санитизироваться (никакого `dangerouslySetInnerHTML` без строгой очистки; отображай plain text / очищенный текст безопасно).
+
+---
+
+## 1. ЗАВИСИМОСТИ
+
+Установи в `dependencies` (так как `esbuild` запускается с `--packages=external`, а `electron-builder` пакует `dependencies`):
+- `nodemailer`
+- `imapflow`
+- `mailparser`
+
+В `devDependencies`:
+- `@types/nodemailer`
+- `@types/mailparser` (проверь, не конфликтуют ли типы `imapflow` — у него встроенные TS-типы; при необходимости проверь `npm run lint`).
+
+Не добавляй лишних тяжёлых пакетов и не ломай установку `electron` / `vite` (при peer-конфликте `esbuild`/`vite` не обновляй мажорные версии существующих пакетов без необходимости).
+
+---
+
+## 2. СХЕМА БАЗЫ ДАННЫХ (`server/db.ts`)
+
+Добавь следующие таблицы (и безопасные индексы):
+
+### 2.1. `mail_accounts` (до 20+ авторизованных почтовых ящиков, например 20 × 20/день = 400/день)
+- `id INTEGER PRIMARY KEY AUTOINCREMENT`
+- `label TEXT NOT NULL DEFAULT ''`
+- `email TEXT NOT NULL UNIQUE` (в нижнем регистре)
+- `display_name TEXT NOT NULL DEFAULT ''`
+- `provider TEXT NOT NULL DEFAULT 'gmail'` (`'gmail' | 'yandex' | 'mailru' | 'custom'`)
+- `smtp_host TEXT NOT NULL`
+- `smtp_port INTEGER NOT NULL DEFAULT 465`
+- `smtp_secure INTEGER NOT NULL DEFAULT 1`
+- `imap_host TEXT NOT NULL`
+- `imap_port INTEGER NOT NULL DEFAULT 993`
+- `imap_secure INTEGER NOT NULL DEFAULT 1`
+- `auth_user TEXT NOT NULL`
+- `password_encrypted TEXT NOT NULL`
+- `password_iv TEXT NOT NULL`
+- `password_auth_tag TEXT NOT NULL`
+- `password_hint TEXT NOT NULL`
+- `daily_limit INTEGER NOT NULL DEFAULT 20` (1..100, дефолт 20)
+- `warmup_enabled INTEGER NOT NULL DEFAULT 1` (плавный разгон: дни 1–3 = макс 5/день, 4–6 = 10/день, 7–10 = 15/день, 11+ = `daily_limit`)
+- `warmup_started_at TEXT NOT NULL`
+- `min_delay_sec INTEGER NOT NULL DEFAULT 90` (минимальный интервал между письмами **с одного и того же ящика**)
+- `status TEXT NOT NULL DEFAULT 'active'` (`'active' | 'paused' | 'cooldown' | 'auth_error' | 'disabled'`)
+- `cooldown_until TEXT`
+- `last_error TEXT`
+- `last_sent_at TEXT`
+- `last_smtp_check_at TEXT`
+- `last_imap_check_at TEXT`
+- `last_imap_uid INTEGER NOT NULL DEFAULT 0`
+- `imap_uid_validity TEXT`
+- `sent_total INTEGER NOT NULL DEFAULT 0`
+- `replies_total INTEGER NOT NULL DEFAULT 0`
+- `bounces_total INTEGER NOT NULL DEFAULT 0`
+- `opens_total INTEGER NOT NULL DEFAULT 0`
+- `created_at TEXT NOT NULL`
+- `updated_at TEXT NOT NULL`
+
+### 2.2. `email_campaigns`
+- `id INTEGER PRIMARY KEY AUTOINCREMENT`
+- `name TEXT NOT NULL`
+- `status TEXT NOT NULL DEFAULT 'draft'` (`'draft' | 'running' | 'paused' | 'completed' | 'cancelled'`)
+- `filters_json TEXT NOT NULL DEFAULT '{}'` (city, category, websiteStatus, priorityTier, minScore, requireNoWebsiteOrWeak, businessIds[])
+- `steps_json TEXT NOT NULL` (массив 1..3 шагов цепочки: `{ stepNumber, delayDays, subjectTemplate, bodyTemplate, replyInThread }`)
+- `sender_signature TEXT NOT NULL DEFAULT ''` (контакт/подпись)
+- `schedule_timezone TEXT NOT NULL DEFAULT 'Europe/Minsk'`
+- `send_window_start TEXT NOT NULL DEFAULT '09:30'`
+- `send_window_end TEXT NOT NULL DEFAULT '17:30'`
+- `skip_weekends INTEGER NOT NULL DEFAULT 1`
+- `max_per_domain_days INTEGER NOT NULL DEFAULT 7` (не слать двум сотрудникам на один корпоративный домен чаще чем раз в N дней)
+- `notify_tg_mode TEXT NOT NULL DEFAULT 'digest'` (`'each' | 'digest' | 'replies_only'`, дефолт `'digest'` раз в 15 минут, чтобы 400 писем/день не заспамили телефон, но с выбором `'each'` по желанию!)
+- `open_tracking_enabled INTEGER NOT NULL DEFAULT 0`
+- `total_enrolled INTEGER NOT NULL DEFAULT 0`
+- `sent_count INTEGER NOT NULL DEFAULT 0`
+- `opened_count INTEGER NOT NULL DEFAULT 0`
+- `replied_count INTEGER NOT NULL DEFAULT 0`
+- `bounced_count INTEGER NOT NULL DEFAULT 0`
+- `failed_count INTEGER NOT NULL DEFAULT 0`
+- `opt_out_count INTEGER NOT NULL DEFAULT 0`
+- `created_at TEXT NOT NULL`
+- `started_at TEXT`
+- `finished_at TEXT`
+- `updated_at TEXT NOT NULL`
+
+### 2.3. `email_campaign_enrollments` (состояние каждого лида в конкретной кампании)
+- `id INTEGER PRIMARY KEY AUTOINCREMENT`
+- `campaign_id INTEGER NOT NULL REFERENCES email_campaigns(id) ON DELETE CASCADE`
+- `business_id INTEGER NOT NULL REFERENCES businesses(id) ON DELETE CASCADE`
+- `to_email TEXT NOT NULL`
+- `to_domain TEXT NOT NULL`
+- `assigned_account_id INTEGER REFERENCES mail_accounts(id) ON DELETE SET NULL` (закрепляется после шага 1 — **Sticky Sender**!)
+- `current_step INTEGER NOT NULL DEFAULT 0`
+- `next_step_number INTEGER NOT NULL DEFAULT 1`
+- `next_send_at TEXT`
+- `root_message_id TEXT` (Message-ID шага 1 для `In-Reply-To` / `References`)
+- `root_subject TEXT`
+- `status TEXT NOT NULL DEFAULT 'pending'` (`'pending' | 'active' | 'replied' | 'paused_ooo' | 'bounced' | 'opt_out' | 'completed' | 'failed' | 'cancelled' | 'skipped'`)
+- `last_error TEXT`
+- `created_at TEXT NOT NULL`
+- `updated_at TEXT NOT NULL`
+- `UNIQUE(campaign_id, business_id)`
+
+### 2.4. `email_outreach_messages` (полный реестр каждого письма — кто, кому, с какого ящика, когда, статус)
+- `id INTEGER PRIMARY KEY AUTOINCREMENT`
+- `campaign_id INTEGER REFERENCES email_campaigns(id) ON DELETE SET NULL`
+- `enrollment_id INTEGER REFERENCES email_campaign_enrollments(id) ON DELETE SET NULL`
+- `business_id INTEGER NOT NULL REFERENCES businesses(id) ON DELETE CASCADE`
+- `account_id INTEGER REFERENCES mail_accounts(id) ON DELETE SET NULL`
+- `from_email TEXT NOT NULL`
+- `to_email TEXT NOT NULL`
+- `to_domain TEXT NOT NULL`
+- `step_number INTEGER NOT NULL DEFAULT 1`
+- `subject TEXT NOT NULL`
+- `body_text TEXT NOT NULL`
+- `body_html TEXT` (используется только если включён open tracking с публичным HTTPS URL)
+- `smtp_message_id TEXT`
+- `in_reply_to TEXT`
+- `references_header TEXT`
+- `tracking_token TEXT UNIQUE` (случайный крипто-токен `crypto.randomBytes(24).toString('hex')`)
+- `status TEXT NOT NULL DEFAULT 'queued'` (`'queued' | 'sending' | 'sent' | 'opened' | 'replied' | 'bounced' | 'failed' | 'cancelled'`)
+- `attempt_count INTEGER NOT NULL DEFAULT 0`
+- `error_message TEXT`
+- `sent_at TEXT`
+- `opened_at TEXT`
+- `open_count INTEGER NOT NULL DEFAULT 0`
+- `first_open_ua TEXT`
+- `replied_at TEXT`
+- `created_at TEXT NOT NULL`
+- `updated_at TEXT NOT NULL`
+
+### 2.5. `email_outreach_replies` (единый Unified Inbox со всех 20 ящиков)
+- `id INTEGER PRIMARY KEY AUTOINCREMENT`
+- `account_id INTEGER NOT NULL REFERENCES mail_accounts(id) ON DELETE CASCADE`
+- `business_id INTEGER REFERENCES businesses(id) ON DELETE SET NULL`
+- `campaign_id INTEGER REFERENCES email_campaigns(id) ON DELETE SET NULL`
+- `enrollment_id INTEGER REFERENCES email_campaign_enrollments(id) ON DELETE SET NULL`
+- `original_message_id INTEGER REFERENCES email_outreach_messages(id) ON DELETE SET NULL`
+- `imap_uid INTEGER`
+- `message_id_header TEXT`
+- `in_reply_to_header TEXT`
+- `references_header TEXT`
+- `from_email TEXT NOT NULL`
+- `from_name TEXT NOT NULL DEFAULT ''`
+- `to_email TEXT NOT NULL`
+- `subject TEXT NOT NULL`
+- `snippet TEXT NOT NULL` (очищенный текст без цитирования `>` и HTML-мусора, до 600 символов)
+- `full_text TEXT NOT NULL` (до 20000 символов)
+- `classification TEXT NOT NULL DEFAULT 'human_reply'` (`'human_reply' | 'bounce' | 'auto_reply' | 'opt_out' | 'unmatched'`)
+- `intent TEXT NOT NULL DEFAULT 'unknown'` (`'interested' | 'question' | 'referral' | 'not_interested' | 'opt_out' | 'ooo' | 'bounce' | 'unknown'`)
+- `ai_summary TEXT`
+- `ai_suggested_reply TEXT`
+- `is_handled INTEGER NOT NULL DEFAULT 0`
+- `telegram_notified INTEGER NOT NULL DEFAULT 0`
+- `telegram_message_id INTEGER`
+- `received_at TEXT NOT NULL`
+- `created_at TEXT NOT NULL`
+- `UNIQUE(account_id, message_id_header)`
+
+### 2.6. `email_stop_list` (чёрный список / отписки / hard bounce)
+- `email TEXT PRIMARY KEY` (lower-case)
+- `domain TEXT` (опционально для блокировки целого домена)
+- `reason TEXT NOT NULL` (`'manual' | 'opt_out' | 'bounce' | 'complaint'`)
+- `source_business_id INTEGER`
+- `created_at TEXT NOT NULL`
+
+### 2.7. `email_mx_cache` (кэш DNS/MX проверки доменов)
+- `domain TEXT PRIMARY KEY`
+- `has_mx INTEGER NOT NULL`
+- `mx_records_json TEXT NOT NULL DEFAULT '[]'`
+- `error_message TEXT`
+- `checked_at TEXT NOT NULL`
+
+### 2.8. Индексы
+Создай индексы на:
+- `email_outreach_messages(status, sent_at DESC)`
+- `email_outreach_messages(to_email, status)`
+- `email_outreach_messages(account_id, sent_at DESC)`
+- `email_outreach_messages(smtp_message_id)`
+- `email_outreach_messages(tracking_token)`
+- `email_campaign_enrollments(status, next_send_at)`
+- `email_campaign_enrollments(to_domain, status)`
+- `email_outreach_replies(classification, received_at DESC)`
+- `email_outreach_replies(business_id)`
+
+---
+
+## 3. СЕРВЕРНАЯ АРХИТЕКТУРА (МОДУЛЬНО, БЕЗ СВАЛКИ В ОДИН ФАЙЛ)
+
+Создай отдельные, чистые TypeScript-модули в `server/outreach/`:
+
+### 3.1. `server/outreach/types.ts`
+Все общие интерфейсы и типы (`MailAccountPublic`, `CampaignStep`, `OutreachSettings`, `ReplyClassification`, `ReplyIntent`, `EmailValidationResult`, пресеты провайдеров).
+
+### 3.2. `server/outreach/mailAccounts.ts`
+Управление пулом почтовых ящиков (1..20+):
+- **Пресеты:**
+  - `gmail`: SMTP `smtp.gmail.com:465` (secure=true), IMAP `imap.gmail.com:993` (secure=true)
+  - `yandex`: SMTP `smtp.yandex.ru:465` (secure=true), IMAP `imap.yandex.ru:993` (secure=true)
+  - `mailru`: SMTP `smtp.mail.ru:465` (secure=true), IMAP `imap.mail.ru:993` (secure=true)
+  - `custom`: пользовательские хосты и порты
+- **Нормализация пароля:** для `gmail` автоматически удалять все пробелы (`replace(/\s+/g, '')`), потому что Google показывает пароль приложения в формате `abcd efgh ijkl mnop` (16 символов). Проверять, что email валиден, пароль не пустой и состоит из ASCII.
+- **Шифрование:** через `encryptValue()` / `decryptValue()` из `../secrets.ts`. Публичный API никогда не отдаёт `password_encrypted` / `iv` / `auth_tag` / открытый пароль — только `passwordHint`.
+- **Массовый импорт (`bulkImportMailAccounts`):**
+  - Принимает многострочный текст. Поддерживает форматы строк (с разделителями `:`, `;`, `\t`):
+    - `email:app_password`
+    - `email:app_password:Display Name`
+    - `email;app_password;Display Name;daily_limit`
+  - Игнорирует пустые строки и строки с `#`.
+  - Автоматически определяет провайдера по домену (`gmail.com`/`googlemail.com` -> gmail, `yandex.*`/`ya.ru` -> yandex, `mail.ru`/`bk.ru`/`inbox.ru`/`list.ru` -> mailru, иначе custom).
+  - Возвращает честный отчёт `{ detected, added, updated, skippedDuplicates, errors: [{ line, reason }] }`.
+- **Вычисление эффективного дневного лимита (`getEffectiveDailyLimit(account)`):**
+  - Если `warmup_enabled === 0`: `account.daily_limit`.
+  - Если `warmup_enabled === 1`: считаем полные дни от `warmup_started_at`:
+    - дни 0–2 -> `Math.min(account.daily_limit, 5)`
+    - дни 3–5 -> `Math.min(account.daily_limit, 10)`
+    - дни 6–9 -> `Math.min(account.daily_limit, 15)`
+    - день 10+ -> `account.daily_limit`
+- **Счётчик отправленных за сегодня (`getAccountSentToday(db, accountId)`):** считается строго по `email_outreach_messages WHERE account_id = ? AND status IN ('sent','opened','replied','bounced') AND sent_at >= ?` (с началом дня в настроенном часовом поясе!).
+- **Умный выбор ящика (`pickAvailableAccount(db, preferredAccountId?)`):**
+  - Если передан `preferredAccountId` (для follow-up шагов 2–3, **Sticky Sender**): проверяет ТОЛЬКО этот ящик — активен ли, не в cooldown, не исчерпан ли дневной лимит, прошёл ли `min_delay_sec` (с джиттером). Если временно недоступен по лимиту/паузе — возвращает `null` (письмо ждёт следующего тика, НЕ уходит с чужого ящика!).
+  - Для шага 1: выбирает из всех `status = 'active'` (плюс возвращает из `cooldown`, если `cooldown_until <= now`), у кого `sentToday < effectiveDailyLimit` и прошёл `min_delay_sec` от `last_sent_at`. Сортировка: **наименьший `sentToday / effectiveDailyLimit`**, затем самый старый `last_sent_at` (равномерное распределение 400/день по 20 ящикам!).
+- **Тест SMTP + IMAP (`testMailAccount(db, accountId)`):**
+  - Реально подключается через `nodemailer` (`transporter.verify()`) И через `ImapFlow` (`client.connect()` -> `client.noop()` -> `client.logout()`), с таймаутами 15 секунд.
+  - Обновляет `last_smtp_check_at`, `last_imap_check_at`, `status`, `last_error`.
+  - Опция `sendSelfTestEmail: true` — отправляет тестовое письмо на сам этот ящик.
+- **Функция массового теста (`testAllMailAccounts`)** — проверяет последовательно (не в 20 потоков сразу), с честным статусом по каждому ящику.
+
+### 3.3. `server/outreach/mxValidator.ts`
+- Проверка email: синтаксис + фильтр мусора (`noreply@`, `no-reply@`, `donotreply@`, `mailer-daemon@`, `example.com`, `sentry.io`, `wixpress.com`, `.png`, `.jpg`, `.svg`, `.css`, `.js`).
+- DNS MX проверка через `node:dns/promises` `resolveMx(domain)` с таймаутом 5 сек и кэшированием в таблице `email_mx_cache` на 14 дней (не спамит DNS повторно).
+- В пакетном режиме перед запуском кампании отсеивает домены без MX (со статусом `'skipped'` и понятной причиной `'Domain has no MX records'`).
+
+### 3.4. `server/outreach/templates.ts`
+Умный генератор писем **без обязательного AI** (работает за 0 мс для 100% лидов):
+- Поддержка переменных:
+  - `{{name}}`, `{{category}}`, `{{city}}`, `{{address}}`, `{{website}}`, `{{http_status}}`, `{{problem}}`, `{{rating}}`, `{{reviews_count}}`, `{{sender_name}}`, `{{sender_contact}}`, `{{first_line}}`.
+- Поддержка **естественного безопасного spintax** для вариативности фраз (`{Добрый день|Здравствуйте}` — детерминированный выбор по hash `businessId + stepNumber`, чтобы предпросмотр совпадал с реальной отправкой!).
+- **Умная дефолтная `{{problem}}` / `{{first_line}}`** из реального последнего `website_audits` и `businesses.website_status`:
+  1. `http_status >= 400` -> «на сайте сейчас ошибка HTTP {status}, страница не открывается»
+  2. `website_status === 'unreachable'` -> «сайт сейчас не открывается при проверке»
+  3. `website_status === 'confirmed_absent'` -> «в карточке компании нет отдельного сайта»
+  4. `!website` (`not_verified`) -> «не нашёл ссылки на сайт в карточке»
+  5. Проблемы HTML-аудита (топ-2 понятным русским языком): нет HTTPS, нет мобильной версии (`viewport`), нет онлайн-записи для сервисной ниши, нет формы/мессенджеров, медленный ответ сервера (>2.5с).
+  6. Фоллбек без вранья (если сайт в порядке): нейтральное предложение по заявкам с телефона.
+- **Дефолтная 3-шаговая цепочка** (редактируется пользователем в UI):
+  - **Шаг 1 (День 0):** короткое человечное письмо (до 60–90 слов, без воды, без цен в лоб, с реальным фактом по компании и строкой отписки: *«Если тема неактуальна — просто ответьте «стоп», больше не напишу.»*).
+  - **Шаг 2 (День 3, `replyInThread: true`):** короткий дожим в той же ветке (`Re: {{root_subject}}`).
+  - **Шаг 3 (День 7, `replyInThread: true`):** короткое вежливое закрытие темы.
+- **Опциональная доработка через AI (использует существующий `server/aiAnalyzer.ts`):** отдельная кнопка «Улучшить черновик через AI» (OpenRouter / Ollama / активный провайдер) для выбранного лида или топ-лидов. Не блокирует отправку, если AI не настроен!
+- **Заголовки письма (RFC):** корректные `From`, `To`, `Subject`, `Date`, `Message-ID`, для шагов 2–3 `In-Reply-To` и `References`, а также `List-Unsubscribe` (`<mailto:from_email?subject=unsubscribe>`) + `List-Unsubscribe-Post` не нужен для mailto-варианта, главное — прозрачный opt-out!
+
+### 3.5. `server/outreach/senderEngine.ts` (Движок отправки с планировщиком)
+Фоновый цикл (тик каждые 15 секунд, `setInterval`, корректно останавливается в `shutdown()`):
+- Глобальный выключатель **`outreach_global_paused`** (аварийная кнопка «Пауза для ВСЕХ кампаний»).
+- **Проверка рабочего окна** (в часовом поясе кампании через `Intl.DateTimeFormat`, например `Europe/Minsk`, проверка дня недели при `skip_weekends === 1`, проверка `HH:MM` между `send_window_start` и `send_window_end`).
+- **Проверка условий перед КАЖДЫМ письмом (safety checks):**
+  1. Кампания в статусе `'running'`.
+  2. Enrollment в статусе `'pending'` или `'active'`, и `next_send_at <= now`.
+  3. Email НЕ в `email_stop_list` (проверяем и полный email, и домен!).
+  4. Компания НЕ закрыта (`permanently_closed = 0`, `activity_status != 'closed_confirmed'`).
+  5. CRM этап НЕ в `['Replied', 'Negotiation', 'Won', 'Lost', 'Archived']`.
+  6. Для шага 1: **нет дубля** (`SELECT 1 FROM email_outreach_messages WHERE to_email = ? AND status IN ('sent','opened','replied','bounced')`) и **соблюдён `max_per_domain_days`** (кроме общих публичных доменов вроде `gmail.com`, `yandex.ru`, `yandex.by`, `mail.ru`, `inbox.ru`, `bk.ru`, `list.ru`, `icloud.com` — их НЕ группировать по домену!!).
+  7. Доступен здоровый ящик через `pickAvailableAccount` (для шага 1 — любой, для шагов 2–3 — строго `assigned_account_id`).
+- **Параллельность и безопасность:**
+  - За один тик отправляем не более 1 письма с одного ящика (и соблюдаем `min_delay_sec` + случайный разброс `±20%` для каждого ящика независимо). Разные ящики могут отправлять параллельно (макс. 2–3 SMTP-соединения одновременно, чтобы не перегружать ОС).
+  - Флаг блокировки (`inFlightAccounts = new Set<number>()`, `inFlightEnrollments = new Set<number>()`) гарантирует **ноль двойных отправок**.
+- **Circuit Breaker на ошибки SMTP:**
+  - `535`, `534`, `EAUTH`, `Invalid login` -> ящик переводится в `auth_error`, немедленное уведомление в Telegram, остальные ящики продолжают работу.
+  - `421`, `454`, `550 5.4.5`, `Daily user sending limit`, `Too many` -> ящик переводится в `cooldown` на 12 часов (или до следующего дня), уведомление в Telegram, остальные ящики продолжают работу.
+  - `550 5.1.1`, `550 User unknown`, `Recipient address rejected` -> hard bounce: enrollment = `bounced`, email добавляется в `email_stop_list` (`reason='bounce'`), `bounces_total++`.
+  - Временная сетевая ошибка (`ETIMEDOUT`, `ECONNRESET`) -> retry до 2 раз с задержкой +30 минут, затем `failed`.
+- **После успешной отправки:**
+  - Запись в `email_outreach_messages` (`status='sent'`, `smtp_message_id`, `sent_at`).
+  - Обновление `mail_accounts` (`sent_total++`, `last_sent_at = now`).
+  - Обновление `email_campaigns` (`sent_count++` если шаг 1 или отдельный счётчик шагов — храни точно, считай агрегатами из `email_outreach_messages` для 100% точности!).
+  - Обновление `email_campaign_enrollments` (если это последний шаг -> `'completed'`, иначе планирует `next_step_number = step + 1`, `next_send_at = now + delayDays`).
+  - Upsert `crm_records` (`stage='Contacted'` только если этап был пустым/`New`/`Analyzed`/`Ready to Contact` — НЕ откатывай `Replied`/`Negotiation`/`Won`!), добавление записи в `crm_interactions` (`channel='email'`, `direction='outbound'`).
+  - Уведомление в Telegram:
+    - если `notify_tg_mode === 'each'`: сразу шлёт карточку (№, ящик, компания, email, тема, шаг).
+    - если `notify_tg_mode === 'digest'`: раз в 15 минут шлёт одну чистую сводку (*«📊 Отправлено за 15 мин: 12 писем (ящики: 6/20 активны). Всего сегодня: 84/400»*).
+    - если `notify_tg_mode === 'replies_only'`: молчит при обычных отправках.
+- **Функция быстрого ответа из Unified Inbox (`replyToThread`):** отправляет твой ответ в ту же ветку (`In-Reply-To`, `References`, `Re: ...`) **строго с того же `account_id`**, сохраняет в `email_outreach_messages` и `crm_interactions`, помечает `email_outreach_replies.is_handled = 1`.
+- **Восстановление после рестарта:** при запуске сервера зависшие `'sending'` записи переводятся обратно в `'queued'`/`'failed'` безопасно без потери учёта (с логированием в `activity_logs`).
+
+### 3.6. `server/outreach/imapListener.ts` (КРИТИЧЕСКАЯ ФИЧА: IMAP-слушатель каждые 5–10 минут!)
+- Фоновый таймер (настройка `outreach_imap_poll_minutes`, дефолт **5 минут**, диапазон 2–30 мин) + кнопка **«Проверить входящие сейчас»** (`POST /api/outreach/imap/poll-now`).
+- **Обязательно НЕ портит реальные входящие:** подключается через `ImapFlow`, открывает `INBOX` (`getMailboxLock('INBOX', { readOnly: true })`!), читает новые письма через **`peek: true`** (не снимает флаг `Unread`!).
+- **Отслеживание прогресса по `UID` + `UIDVALIDITY`:**
+  - Если `uidValidity` изменился (или первый запуск для ящика: `last_imap_uid === 0`), **НЕ** выкачивает всю историю Gmail за 5 лет! На первом запуске ищет только письма **за последние 3 дня** (`since`) или ставит `last_imap_uid = currentMaxUid - 20`.
+  - Сохраняет `last_imap_uid` и `imap_uid_validity` после успешной обработки.
+- **Парсинг через `mailparser` (`simpleParser`):** корректная кириллица, UTF-8, `windows-1251`, `quoted-printable`, заголовки `Message-ID`, `In-Reply-To`, `References`, `Auto-Submitted`, `X-Autoreply`, `Precedence`, `Content-Type`.
+- **Не обрабатывает собственные письма**, отправленные нашими ящиками (проверка по `from_email` среди всех `mail_accounts.email` и по `smtp_message_id`).
+- **Сопоставление с нашим лидом (приоритет):**
+  1. По заголовкам `In-Reply-To` и `References` против `email_outreach_messages.smtp_message_id` (самое точное!).
+  2. Фоллбек: по `from_email` (lower-case) против `email_outreach_messages.to_email` (последнее отправленное письмо).
+  3. Если письмо похоже на bounce (NDR) — парсит упавший адрес из тела / `message/delivery-status` и ищет по нему в `email_outreach_messages.to_email`!
+- **Классификатор (`classifyIncomingMessage`):**
+  1. **`bounce`:** отправитель `mailer-daemon@` / `postmaster@` / `MAILER-DAEMON`, либо тема/тело содержат `Delivery Status Notification`, `Undelivered Mail`, `Mail delivery failed`, `Address not found`, `550 5.1.1`, `Recipient address rejected` ->
+     - НЕ ставит `CRM = Replied`!
+     - Переводит `email_outreach_messages.status = 'bounced'`, `enrollment.status = 'bounced'`, добавляет адрес в `email_stop_list` (`reason='bounce'`), `mail_accounts.bounces_total++`.
+     - Если с одного ящика за сутки bounce rate > 8% (при ≥15 письмах) — переводит ящик в `paused` и шлёт **⚠️ тревогу в Telegram**.
+  2. **`auto_reply` (OOO):** заголовки `Auto-Submitted` (`auto-replied` / `auto-generated`), `X-Autoreply`, `X-Autorespond`, `Precedence: auto_reply/bulk`, либо фразы в теме (`Автоответ`, `Out of office`, `Automatic reply`, `В отпуске`) ->
+     - НЕ помечает горячим ответом человека, НЕ стопает окончательно (ставит `paused_ooo` или логирует, без фальшивого `Replied`).
+  3. **`opt_out`:** (среди сопоставленных ответов) текст содержит явный отказ/отписку (`стоп`, `отписаться`, `не пишите`, `удалите из базы`, `не присылайте`, `unsubscribe`, `remove me`, `do not contact`) ->
+     - МГНОВЕННО стопает все pending/active enrollments этого email и компании!
+     - Добавляет email в `email_stop_list` (`reason='opt_out'`).
+     - Ставит `CRM = Archived` + `crm_interactions`.
+     - Шлёт тихое уведомление в Telegram.
+  4. **`human_reply`:**
+     - **МГНОВЕННО останавливает всю цепочку дожимов** (`email_campaign_enrollments` -> `status = 'replied'`, `next_send_at = NULL`, все неотправленные `'queued'` письма для этого лида -> `'cancelled'`).
+     - Очищает цитирование старого письма (`On ... wrote:`, `> ...`, `____`, `С уважением` в цитате), оставляя живой текст ответа клиента.
+     - Переводит `crm_records.stage = 'Replied'` (если не `Won`/`Negotiation`), пишет `crm_interactions` (`channel='email'`, `direction='inbound'`, `summary = snippet`).
+     - Обновляет `email_outreach_messages.status = 'replied'`, `replied_at = now`, `mail_accounts.replies_total++`.
+     - **Опционально** (если в Settings настроен рабочий AI-провайдер, например OpenRouter/Ollama) определяет `intent` (`interested | question | referral | not_interested`) и генерирует `ai_summary` + короткий `ai_suggested_reply` (2 предложения по-человечески). Если AI недоступен — не падает, использует простой regex-определитель `intent`.
+     - **Мгновенно шлёт горячее уведомление в Telegram с ИНТЕРАКТИВНЫМИ КНОПКАМИ СТАТУСА!**
+- **Дедупликация входящих:** `UNIQUE(account_id, message_id_header)` + проверка на отсутствие дубля в TG.
+- **Умный backoff при сбое IMAP одного ящика:** если у ящика #7 упал пароль (`auth_error`), слушатель **продолжает опрашивать остальные 19 ящиков** и уведомляет в Telegram только про #7.
+
+### 3.7. `server/outreach/tracking.ts` (Честный Open Tracking)
+- **НЕ** включается по умолчанию для `localhost` / `127.0.0.1`!
+- Читает настройку `outreach_tracking_base_url` (например `https://track.mydomain.com`).
+- `isTrackingUrlPubliclyUsable(url)`: проверяет `https://` (или `http://` не на localhost/приватных IP) через `validatePublicHttpUrl`.
+- Если включено: генерирует минимальный чистый HTML-вариант письма (текст + `<img src="${baseUrl}/api/outreach/track/open/${token}.gif" width="1" height="1" alt="" style="display:none" />`), сохраняя plain-text альтернативу.
+- Endpoint `GET /api/outreach/track/open/:token.gif`:
+  - Всегда возвращает валидный `1x1` transparent GIF (`Buffer`), `Content-Type: image/gif`, `Cache-Control: no-store, no-cache, must-revalidate, private`.
+  - Если токен найден:
+    - Игнорирует мгновенное ложное срабатывание (`sent_at` менее 5 секунд назад, когда сканер провайдера проверяет отправленное письмо).
+    - Записывает `opened_at` (первое открытие), `open_count++`, `first_open_ua`, переводит `status` с `'sent'` на `'opened'` (НЕ перетирает `'replied'` / `'bounced'`!).
+    - Обновляет `mail_accounts.opens_total++` (только на первом открытии).
+    - Если включена настройка `outreach_notify_on_open === '1'` — шлёт **ОДНО** уведомление в Telegram на первое открытие (*«👀 Открыто письмо (примерно): {company} ({email})»*, с пометкой про прокси).
+
+### 3.8. `server/outreach/telegramBot.ts` (Двусторонний Telegram Command Center без вебхука!)
+- Использует существующие `TELEGRAM_BOT_TOKEN` и `TELEGRAM_CHAT_ID` из `getSecret(db, ...)`.
+- Не ломает `sendTelegramAlert(db, message)` из `server/worker.ts`!
+- **Отправка карточки ответа с inline-кнопками (`sendReplyNotificationToTelegram`):**
+  ```
+  🔥 НОВЫЙ ОТВЕТ [interested]
+  🏢 Компания: Paul (Минск) · Tier A · Score 86
+  👤 От: имя <email>
+  📬 На ящик: sender03@gmail.com
+  📝 Тема: Re: Ошибка 500 на сайте
+  
+  Текст ответа:
+  «...очищенный текст...»
+  
+  💡 Черновик ответа (если AI включён): ...
+  ```
+  Inline Keyboard (короткий `callback_data` до 64 байт!):
+  - Row 1: `[🔥 В переговоры]` (`crm:neg:<replyId>`) | `[✅ Сделка]` (`crm:won:<replyId>`)
+  - Row 2: `[👎 Отказ]` (`crm:lost:<replyId>`) | `[🛑 Стоп-лист]` (`crm:stop:<replyId>`)
+  - Row 3: `[🤖 Накидать ответ]` (`crm:draft:<replyId>`)
+- **Long Polling (`getUpdates`, таймаут 25с, только когда настроены токен + chatId):**
+  - Строгая проверка безопасности: обрабатывать сообщения и `callback_query` **ТОЛЬКО** если `String(chat.id) === String(configuredChatId)` (или `@username` совпал)! Чужие клики и команды игнорировать молча.
+  - Нажатие на кнопку:
+    - мгновенно меняет `crm_records.stage` (`Negotiation` / `Won` / `Lost` / `Archived`);
+    - при `stop` добавляет email в `email_stop_list` и стопает все кампании лида;
+    - при `draft` генерирует через AI (или шаблон) черновик ответа и отправляет отдельным сообщением в Telegram (чтобы ты мог скопировать и ответить);
+    - помечает `email_outreach_replies.is_handled = 1`;
+    - вызывает `answerCallbackQuery` и `editMessageReplyMarkup` / `editMessageText`, дописывая снизу `Статус обновлён: ✅ Сделка (HH:MM)`.
+  - Команда `/status` в чате с ботом: отправляет краткую живую сводку: `Ящиков активно: X/20 | Сегодня отправлено: Y/Z | Открытий: O | Ответов: R | Bounces: B | Необработанных ответов: U`.
+  - Команда `/pause` и `/resume`: ставит на паузу / снимает глобальную паузу со всех рассылок прямо с телефона!
+  - Если приходит `409 Conflict` (открыто 2 экземпляра приложения), не спамить в логи — уйти в паузу 60 секунд и повторить аккуратно.
+  - Ежедневная сводка (например в `18:30` по `Europe/Minsk`, 1 раз в день, храним дату последней отправки в `app_settings`).
+  - Корректно прерывать `fetch` через `AbortController` внутри `shutdown()`.
+
+### 3.9. `server/outreach/analytics.ts`
+Реальные агрегированные SQL-метрики без моков:
+- Глобальные KPI: `activeAccounts`, `totalAccounts`, `pausedOrErrorAccounts`, `effectiveDailyCapacity`, `sentToday`, `sentTotal`, `openedTotal`, `openRate`, `repliedTotal`, `replyRate`, `bouncedTotal`, `bounceRate`, `optOutTotal`, `unhandledReplies`, `stopListCount`, `trackingActive`.
+- Разбивка по каждому из 20 ящиков (`id`, `email`, `label`, `provider`, `status`, `cooldownUntil`, `warmupEnabled`, `warmupDay`, `effectiveDailyLimit`, `sentToday`, `sentTotal`, `openedTotal`, `repliedTotal`, `bouncesTotal`, `replyRate`, `bounceRate`, `lastSentAt`, `lastImapCheckAt`, `lastError`).
+- Динамика по дням (7 / 30 дней): `{ date, sent, opened, replied, bounced }` (честно из `email_outreach_messages` и `email_outreach_replies`).
+- Разбивка по кампаниям и по шагам (`Step 1` vs `Step 2` vs `Step 3`).
+- CSV-экспорт журнала отправок (с нейтрализацией формул `=`, `+`, `-`, `@` и UTF-8 BOM).
+
+---
+
+## 4. API РОУТЫ В `server.ts`
+
+Подключи внутри `startServer()` (перед `app.all('/api/*', ...)`) и останови все таймеры/polling в `shutdown()`:
+
+**Настройки и аналитика:**
+- `GET /api/outreach/overview?days=14` — KPI + таблица по ящикам + график по дням + статус воркеров/трекинга/TG-поллинга.
+- `GET /api/outreach/settings` / `PUT /api/outreach/settings` — глобальная пауза, `imapPollMinutes`, `trackingBaseUrl`, `notifyOnOpen`, `dailySummaryTime`, `defaultTimezone`, `defaultWindowStart`, `defaultWindowEnd`, `defaultSkipWeekends`, `defaultSenderName`, `defaultSenderContact`.
+- `POST /api/outreach/global-pause` — `{ paused: boolean }`.
+
+**Пул почтовых ящиков (Mailboxes):**
+- `GET /api/outreach/accounts`
+- `POST /api/outreach/accounts` — добавить 1 ящик (с шифрованием пароля).
+- `POST /api/outreach/accounts/bulk` — массовый импорт до 50 ящиков (`email:app_password[:display_name]`).
+- `PATCH /api/outreach/accounts/:id` — лимит, warmup, min_delay_sec, status, display_name, label.
+- `DELETE /api/outreach/accounts/:id`
+- `POST /api/outreach/accounts/:id/test` — `{ sendSelfTest?: boolean }` (реальный тест SMTP + IMAP).
+- `POST /api/outreach/accounts/test-all` — последовательная проверка всех ящиков.
+
+**Кампании и цепочки (Campaigns & Enrollments):**
+- `GET /api/outreach/campaigns`
+- `POST /api/outreach/campaigns/preview-recipients` — считает подходящих лидов, отсеивает дубли / стоп-лист / закрытые / уже contacted / без MX (кнопка MX check).
+- `POST /api/outreach/campaigns` — создать кампанию.
+- `POST /api/outreach/campaigns/:id/start` — энроллит отфильтрованных лидов, ставит `status='running'`, запускает движок.
+- `POST /api/outreach/campaigns/:id/pause`
+- `POST /api/outreach/campaigns/:id/resume`
+- `POST /api/outreach/campaigns/:id/cancel`
+- `GET /api/outreach/campaigns/:id/enrollments`
+- `POST /api/outreach/templates/preview` — рендер превью шаблона + spintax на реальном лиде из БД.
+- `POST /api/outreach/mx/validate-batch` — проверяет MX доменов для списка лидов с кэшем в `email_mx_cache`.
+
+**IMAP и Единый Inbox ответов:**
+- `POST /api/outreach/imap/poll-now` — ручной внеочередной опрос всех активных ящиков.
+- `GET /api/outreach/replies?classification=all&accountId=&handled=all&search=`
+- `PATCH /api/outreach/replies/:id` — `{ is_handled, crm_stage?, add_to_stop_list? }`
+- `POST /api/outreach/replies/:id/send-reply` — отправить твой ответ в ту же ветку с того же ящика.
+- `POST /api/outreach/replies/:id/draft-ai` — сгенерировать черновик ответа через существующий AI Manager.
+
+**Журнал отправок, Стоп-лист и Трекинг:**
+- `GET /api/outreach/messages?status=&accountId=&campaignId=&search=&limit=100&offset=0`
+- `GET /api/outreach/messages/export.csv`
+- `GET /api/outreach/stoplist` / `POST /api/outreach/stoplist` / `DELETE /api/outreach/stoplist/:email`
+- `GET /api/outreach/track/open/:token.gif` (публичный pixel endpoint, без ошибок на несуществующем токене — всегда `image/gif`).
+
+Внутри `shutdown()` в `server.ts` обязательно корректно останавливай:
+- `stopSenderEngine()`
+- `stopImapListener()`
+- `stopTelegramBotPolling()`
+
+---
+
+## 5. ПОЛЬЗОВАТЕЛЬСКИЙ ИНТЕРФЕЙС (`src/components/OutreachView.tsx`)
+
+Создай единый раздел **`Outreach`** в фирменном тёмном стиле `LeadHunter` (`#111214`, `#141518`, `#1A1B1F`, `#25272D`, акцент `#FF7A45`, `#22C55E`, `#F59E0B`, `#EF4444`, `tabular-nums`):
+
+Подключи:
+- `src/types/dashboard.ts` -> добавь `'outreach'` в `NavSection` + нужные TS-интерфейсы.
+- `src/components/Sidebar.tsx` -> пункт **`Outreach`** (иконка `Mail`) с бейджем количества необработанных ответов (`unhandledReplies`).
+- `src/App.tsx` -> рендер `OutreachView` + обновление счётчика при переключении / polling.
+
+Внутри `OutreachView.tsx` сделай **5 вкладок**:
+
+1. **`Overview` (Аналитика — главный экран рассылки):**
+   - Кнопки вверху: глобальная **`Пауза всех рассылок` / `Возобновить`**, **`Проверить входящие сейчас`**, **`Обновить`**.
+   - 6 карточек KPI: `Отправлено сегодня / ёмкость (напр. 120 / 400)`, `Всего отправлено`, `Открытия *`, `Ответы (%)`, `Bounces`, `Активные ящики / Проблемы`.
+   - Простой интерактивный SVG/div график отправок, открытий и ответов по дням (7 / 30 дней).
+   - **Таблица здоровья всех 20 ящиков**: Email, провайдер, статус (цветной бейдж), Warmup день / эффективный лимит, `Сегодня / Лимит` (прогресс-бар), Всего, Opens, Replies (%), Bounces (%), последняя IMAP-проверка, последняя ошибка.
+   - Пояснение под карточкой Openings: `* Приблизительная метрика: работает только при заданном публичном HTTPS Tracking URL; прокси Gmail/Apple Mail могут давать ложные срабатывания.`
+
+2. **`Mailboxes` (Пул до 20+ ящиков):**
+   - **Честный информационный блок** сверху: личные бесплатные `@gmail.com` чувствительны к холодным рассылкам (рекомендуются собственные домены/Workspace с SPF/DKIM/DMARC и плавный warmup 5→10→15→20/день).
+   - **Массовый импорт (textarea):** вставь до 20+ строк `email:app_password[:Имя]` → кнопка **`Импортировать ящики`** → отчёт сколько добавлено / ошибок.
+   - Форма добавления одного ящика (выбор пресета `Gmail / Yandex / Mail.ru / Custom SMTP+IMAP`).
+   - Список всех ящиков с инлайн-управлением: ползунок/число лимита, переключатель Warmup, пауза/возобновление, **`Тест SMTP+IMAP`**, **`Тест себе`**, удалить + общая кнопка **`Проверить все ящики`**.
+
+3. **`Campaigns` (Кампании и 3-шаговая цепочка):**
+   - Создание/запуск кампании: фильтры лидов (город, категория, Tier A/B/C, статус сайта, мин. score), кнопка **`Проверить MX и посчитать получателей`**.
+   - Редактор **3 шагов** (`Шаг 1 / День 0`, `Шаг 2 / День 3`, `Шаг 3 / День 7`) с кнопками вставки переменных (`{{name}}`, `{{problem}}`, `{{website}}`, ...) и **живым предпросмотром** на реальном лиде из БД!
+   - Настройки расписания (окно времени `09:30–17:30`, часовой пояс `Europe/Minsk`, пропуск выходных, макс. писем на один корпоративный домен, режим уведомлений в TG: `each | digest | replies_only`).
+   - Кнопка **`Запустить кампанию`** + список кампаний с **`Pause / Resume / Cancel`** и конверсией по каждой кампании и шагу.
+
+4. **`Inbox` (Единые входящие ответы со всех 20 ящиков):**
+   - Фильтры: `Ответы людей`, `Интерес 🔥`, `Вопросы`, `Перенаправления`, `Отказы`, `Отписки`, `Автоответы`, `Bounces`, `Только необработанные`.
+   - Список диалогов слева / карточка справа: компания, город, score, на какой из 20 ящиков пришёл ответ, очищенный текст ответа, AI-резюме (если доступно), **форма ответа прямо из LeadHunter** (кнопка `Отправить ответ` с того же ящика в ту же ветку + `Сгенерировать черновик AI`), кнопки статуса CRM (`Negotiation / Won / Lost / Stop-list`).
+
+5. **`Log & Settings` (Журнал, Стоп-лист, Tracking и Telegram):**
+   - Фильтруемая таблица **всех** отправленных/запланированных/ошибочных писем (`Кому`, `Компания`, `С какого ящика`, `Шаг`, `Тема`, `Статус`, `Время`, `Ошибка`) + кнопка **`Скачать CSV`**.
+   - Управление **`email_stop_list`** (добавить вручную, удалить, список с причинами `opt_out / bounce / manual`).
+   - Блок настроек IMAP-опроса (2–30 мин, дефолт 5 мин), **Tracking Base URL** (по умолчанию выключен на localhost, явное предупреждение если введён `localhost`/`127.0.0.1`), уведомления в TG (при ответах / сводка каждые 15 мин / время ежедневного отчёта / при открытиях).
+   - Ссылка/кнопка на `Settings` для ввода `TELEGRAM_BOT_TOKEN` и `TELEGRAM_CHAT_ID`.
+
+---
+
+## 6. ОБЯЗАТЕЛЬНЫЕ ТЕСТЫ (`src/utils/backend.test.ts` ИЛИ `src/utils/outreach.test.ts`)
+
+Добавь автоматические тесты (на временной SQLite БД через `BUILDLY_DB_PATH` + `withTempDb`, без реального спама в интернет!):
+1. Шифрование/дешифрование пароля ящика в `mail_accounts` (в БД хранится шифр, публичный API НЕ возвращает пароль).
+2. `bulkImportMailAccounts`: парсинг `email:pass`, удаление пробелов из 16-символьного Gmail App Password, авто-определение пресета, отсев дублей и невалидных строк.
+3. `getEffectiveDailyLimit` (warmup дни 1–3 = 5, 4–6 = 10, 7–10 = 15, 11+ = daily_limit) + `pickAvailableAccount` (round-robin по наименьшей загрузке + **Sticky Sender** для шага 2/3).
+4. Per-domain лимит: не даёт отправить 2 письма на один корпоративный домен (`uhg.by`), НО разрешает разные компании на `@gmail.com` / `@mail.ru` / `@yandex.ru`.
+5. `classifyIncomingMessage`: точно отличает `bounce` (NDR -> стоп-лист, НЕ `Replied`), `auto_reply` (OOO), `opt_out` («стоп» -> стоп-лист + `Archived`), и `human_reply` (стопает цепочку дожимов + переводит CRM в `Replied`).
+6. Сопоставление ответа через `In-Reply-To` / `References` по `smtp_message_id` и фоллбек по `from_email`.
+7. Tracking pixel endpoint: всегда отдаёт `image/gif`, игнорирует моментальное открытие (<5с), не перетирает `replied`/`bounced` обратно на `opened`.
+8. Telegram `callback_query` handler: отклоняет клики от чужого `chat_id` и корректно обновляет CRM/стоп-лист от авторизованного `TELEGRAM_CHAT_ID`.
+9. Проверка рабочего окна (`isWithinSendingWindow` для `Europe/Minsk` с `skip_weekends`).
+10. CSV-экспорт журнала нейтрализует формулы (`=`, `+`, `-`, `@`).
+
+---
+
+## 7. ФИНАЛЬНАЯ ПРОВЕРКА
+
+После реализации обязательно запусти и убедись, что всё зелёное (исправь все ошибки, которые всплывут):
+1. `npm run lint` (`tsc --noEmit`) — 0 ошибок.
+2. `npx tsx --test src/utils/backend.test.ts` (и новый тестовый файл, если создал отдельный) — все тесты проходят.
+3. `npm run build:desktop` (`vite build && npm run build:server`) — сборка без ошибок; убедись, что `dist-server/server.mjs` корректно импортируется и запускается (и в `startServer` корректно вызывается `shutdown()`).
+4. Не оставляй TODO, фейковых цифр или кнопок без обработчиков.
+
+В финальном ответе кратко и честно перечисли:
+- Какие файлы созданы и изменены.
+- Какие команды прошли и какие реальные результаты тестов/сборки.
+- Как пользователю за 3 минуты подключить первые ящики, включить IMAP и настроить Telegram-кнопки (и напомни про пересборку `.exe` / `npm run dev` + ограничение Open Tracking без публичного HTTPS URL).

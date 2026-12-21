@@ -9,6 +9,7 @@ import { IntegrationStatusView } from './components/IntegrationStatusView';
 import { KpiRow } from './components/KpiRow';
 import { LeadsTable } from './components/LeadsTable';
 import { BusinessDetailModal, BusinessFormModal } from './components/Modals';
+import { OutreachView } from './components/OutreachView';
 import { PipelineReadinessCard } from './components/PipelineReadinessCard';
 import { RecentAiAnalysesSection } from './components/RecentAiAnalysesSection';
 import { SearchCompaniesView, type SearchPrefill } from './components/SearchCompaniesView';
@@ -110,6 +111,7 @@ export default function App() {
   const [checkingIntegrations, setCheckingIntegrations] = useState(false);
   const [searchPrefill, setSearchPrefill] = useState<SearchPrefill | null>(null);
   const [automationStatus, setAutomationStatus] = useState<AutomationStatusPayload | null>(null);
+  const [unhandledRepliesCount, setUnhandledRepliesCount] = useState(0);
   const [refreshSignal, setRefreshSignal] = useState(0);
 
   // Query filters for Leads Database & Dashboard table
@@ -131,6 +133,19 @@ export default function App() {
   const [formModalOpen, setFormModalOpen] = useState(false);
   const [editingBusiness, setEditingBusiness] = useState<BusinessRecord | null>(null);
   const [inspectedBusinessId, setInspectedBusinessId] = useState<number | null>(null);
+
+  const handleOutreachNotify = useCallback((type: 'error' | 'success', message: string) => {
+    setFeedback({ type, message });
+  }, []);
+
+  const readJsonSafe = async (res: Response): Promise<Record<string, unknown>> => {
+    try {
+      const data: unknown = await res.json();
+      return data && typeof data === 'object' ? (data as Record<string, unknown>) : {};
+    } catch {
+      return {};
+    }
+  };
 
   const recheckIntegrations = useCallback(async () => {
     setCheckingIntegrations(true);
@@ -237,6 +252,14 @@ export default function App() {
       if (autoRes.ok) {
         setAutomationStatus((await autoRes.json()) as AutomationStatusPayload);
       }
+      void fetch('/api/outreach/overview?days=7')
+        .then((r) => (r.ok ? r.json() : null))
+        .then((ov) => {
+          if (ov?.kpis?.unhandledReplies !== undefined) {
+            setUnhandledRepliesCount(Number(ov.kpis.unhandledReplies) || 0);
+          }
+        })
+        .catch(() => undefined);
       setRefreshSignal((s) => s + 1);
     } catch (err) {
       setFeedback({
@@ -377,19 +400,26 @@ export default function App() {
     setFeedback(null);
     try {
       const res = await fetch(`/api/audits/${businessId}`, { method: 'POST' });
-      const data = await res.json();
+      const data = await readJsonSafe(res);
       if (!res.ok) {
-        setFeedback({ type: 'error', message: data.error || 'Website audit failed.' });
+        setFeedback({ type: 'error', message: String(data.error || 'Website audit failed.') });
         return;
       }
-      const audit = data.audit as { reachable: boolean; auditScore: number; httpStatus: number | null; errorMessage: string | null };
+      const audit = data.audit as {
+        reachable: boolean;
+        auditScore: number;
+        httpStatus: number | null;
+        errorMessage: string | null;
+      };
       setFeedback({
-        type: audit.reachable ? 'success' : 'error',
-        message: audit.reachable
+        type: audit?.reachable ? 'success' : 'error',
+        message: audit?.reachable
           ? `Аудит завершён: HTTP ${audit.httpStatus}, оценка ${audit.auditScore}/100.`
-          : `Сайт недоступен: ${audit.errorMessage}`,
+          : `Сайт недоступен: ${audit?.errorMessage || 'unknown error'}`,
       });
       await loadAll();
+    } catch (err) {
+      setFeedback({ type: 'error', message: err instanceof Error ? err.message : 'Website audit request failed.' });
     } finally {
       setBusyActionId(null);
     }
@@ -411,16 +441,19 @@ export default function App() {
           model,
         }),
       });
-      const data = await res.json();
+      const data = await readJsonSafe(res);
       if (!res.ok) {
-        setFeedback({ type: 'error', message: data.error || 'AI analysis failed.' });
+        setFeedback({ type: 'error', message: String(data.error || 'AI analysis failed.') });
         return;
       }
+      const analysis = data.analysis as { lead_score?: number } | undefined;
       setFeedback({
         type: 'success',
-        message: `AI Analysis (${data.provider}) сохранён в SQLite: Lead Score ${data.analysis.lead_score}/100.`,
+        message: `AI Analysis (${String(data.provider || 'AI')}) сохранён в SQLite: Lead Score ${analysis?.lead_score ?? 0}/100.`,
       });
       await loadAll();
+    } catch (err) {
+      setFeedback({ type: 'error', message: err instanceof Error ? err.message : 'AI analysis request failed.' });
     } finally {
       setBusyActionId(null);
     }
@@ -431,9 +464,9 @@ export default function App() {
     setFeedback(null);
     try {
       const res = await fetch(`/api/businesses/${businessId}/enrich`, { method: 'POST' });
-      const data = await res.json();
+      const data = await readJsonSafe(res);
       if (!res.ok) {
-        setFeedback({ type: 'error', message: data.error || 'Contact enrichment failed.' });
+        setFeedback({ type: 'error', message: String(data.error || 'Contact enrichment failed.') });
         return;
       }
       const enr = data.enrichment as
@@ -448,6 +481,8 @@ export default function App() {
         message: `Обогащение завершено: найдено новых данных ${added}.`,
       });
       await loadAll();
+    } catch (err) {
+      setFeedback({ type: 'error', message: err instanceof Error ? err.message : 'Enrichment request failed.' });
     } finally {
       setBusyActionId(null);
     }
@@ -457,9 +492,14 @@ export default function App() {
     setBusyActionId(`score-${businessId}`);
     try {
       const res = await fetch(`/api/scoring/recalculate/${businessId}`, { method: 'POST' });
-      if (res.ok) {
-        await loadAll();
+      if (!res.ok) {
+        const data = await readJsonSafe(res);
+        setFeedback({ type: 'error', message: String(data.error || 'Failed to recalculate score.') });
+        return;
       }
+      await loadAll();
+    } catch (err) {
+      setFeedback({ type: 'error', message: err instanceof Error ? err.message : 'Score recalculation failed.' });
     } finally {
       setBusyActionId(null);
     }
@@ -656,37 +696,56 @@ export default function App() {
   };
 
   const handleToggleWorker = async (enabled: boolean) => {
-    const res = await fetch('/api/automation/worker/toggle', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ enabled }),
-    });
-    if (res.ok) {
-      setAutomationStatus((await res.json()) as AutomationStatusPayload);
+    try {
+      const res = await fetch('/api/automation/worker/toggle', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled }),
+      });
+      const data = await readJsonSafe(res);
+      if (!res.ok) {
+        setFeedback({ type: 'error', message: String(data.error || 'Failed to toggle worker.') });
+        return;
+      }
+      setAutomationStatus(data as unknown as AutomationStatusPayload);
+    } catch (err) {
+      setFeedback({ type: 'error', message: err instanceof Error ? err.message : 'Failed to toggle worker.' });
     }
   };
 
   const handleRetryFailed = async () => {
-    const res = await fetch('/api/automation/tasks/retry-failed', { method: 'POST' });
-    const data = await res.json();
-    if (res.ok) {
-      setFeedback({ type: 'success', message: `Повторно поставлено в очередь: ${data.retried}` });
+    try {
+      const res = await fetch('/api/automation/tasks/retry-failed', { method: 'POST' });
+      const data = await readJsonSafe(res);
+      if (!res.ok) {
+        setFeedback({ type: 'error', message: String(data.error || 'Failed to retry tasks.') });
+        return;
+      }
+      setFeedback({ type: 'success', message: `Повторно поставлено в очередь: ${Number(data.retried) || 0}` });
       await loadAutomation();
+    } catch (err) {
+      setFeedback({ type: 'error', message: err instanceof Error ? err.message : 'Failed to retry tasks.' });
     }
   };
 
   const handleEnqueueBatch = async (
     taskType: 'audit_website' | 'enrich_contacts' | 'recalculate_score' | 'ai_analyze',
   ) => {
-    const res = await fetch('/api/automation/enqueue-batch', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ taskType, limit: 30 }),
-    });
-    const data = await res.json();
-    if (res.ok) {
-      setFeedback({ type: 'success', message: `Добавлено задач в очередь (${taskType}): ${data.queued}` });
+    try {
+      const res = await fetch('/api/automation/enqueue-batch', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ taskType, limit: 30 }),
+      });
+      const data = await readJsonSafe(res);
+      if (!res.ok) {
+        setFeedback({ type: 'error', message: String(data.error || 'Failed to enqueue tasks.') });
+        return;
+      }
+      setFeedback({ type: 'success', message: `Добавлено задач в очередь (${taskType}): ${Number(data.queued) || 0}` });
       await loadAutomation();
+    } catch (err) {
+      setFeedback({ type: 'error', message: err instanceof Error ? err.message : 'Failed to enqueue tasks.' });
     }
   };
 
@@ -699,43 +758,69 @@ export default function App() {
     limit_count: number;
     interval_minutes: number;
   }) => {
-    const res = await fetch('/api/automation/schedules', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    });
-    const data = await res.json();
-    if (!res.ok) {
-      setFeedback({ type: 'error', message: data.error || 'Failed to create schedule.' });
-      return;
+    try {
+      const res = await fetch('/api/automation/schedules', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const data = await readJsonSafe(res);
+      if (!res.ok) {
+        setFeedback({ type: 'error', message: String(data.error || 'Failed to create schedule.') });
+        return;
+      }
+      setFeedback({ type: 'success', message: 'Расписание автосбора сохранено.' });
+      await loadAutomation();
+    } catch (err) {
+      setFeedback({ type: 'error', message: err instanceof Error ? err.message : 'Failed to create schedule.' });
     }
-    setFeedback({ type: 'success', message: 'Расписание автосбора сохранено.' });
-    await loadAutomation();
   };
 
   const handleToggleSchedule = async (id: number, enabled: boolean) => {
-    await fetch(`/api/automation/schedules/${id}`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ enabled }),
-    });
-    await loadAutomation();
+    try {
+      const res = await fetch(`/api/automation/schedules/${id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled }),
+      });
+      if (!res.ok) {
+        const data = await readJsonSafe(res);
+        setFeedback({ type: 'error', message: String(data.error || 'Failed to update schedule.') });
+        return;
+      }
+      await loadAutomation();
+    } catch (err) {
+      setFeedback({ type: 'error', message: err instanceof Error ? err.message : 'Failed to update schedule.' });
+    }
   };
 
   const handleRunScheduleNow = async (id: number) => {
-    const res = await fetch(`/api/automation/schedules/${id}/run-now`, { method: 'POST' });
-    const data = await res.json();
-    if (!res.ok) {
-      setFeedback({ type: 'error', message: data.error || 'Failed to execute schedule.' });
-      return;
+    try {
+      const res = await fetch(`/api/automation/schedules/${id}/run-now`, { method: 'POST' });
+      const data = await readJsonSafe(res);
+      if (!res.ok) {
+        setFeedback({ type: 'error', message: String(data.error || 'Failed to execute schedule.') });
+        return;
+      }
+      setFeedback({ type: 'success', message: 'Запланированный сбор запущен.' });
+      await loadAll();
+    } catch (err) {
+      setFeedback({ type: 'error', message: err instanceof Error ? err.message : 'Failed to execute schedule.' });
     }
-    setFeedback({ type: 'success', message: 'Запланированный сбор запущен.' });
-    await loadAll();
   };
 
   const handleDeleteSchedule = async (id: number) => {
-    await fetch(`/api/automation/schedules/${id}`, { method: 'DELETE' });
-    await loadAutomation();
+    try {
+      const res = await fetch(`/api/automation/schedules/${id}`, { method: 'DELETE' });
+      if (!res.ok) {
+        const data = await readJsonSafe(res);
+        setFeedback({ type: 'error', message: String(data.error || 'Failed to delete schedule.') });
+        return;
+      }
+      await loadAutomation();
+    } catch (err) {
+      setFeedback({ type: 'error', message: err instanceof Error ? err.message : 'Failed to delete schedule.' });
+    }
   };
 
   const handleTestApi = async (provider: AiProvider) => {
@@ -776,6 +861,7 @@ export default function App() {
         totalCompanies={dashboard.kpis.totalCompanies}
         auditedCount={dashboard.kpis.auditedCount}
         crmCount={dashboard.kpis.crmCount}
+        unhandledRepliesCount={unhandledRepliesCount}
         searchJobsCount={searchJobs.length}
         mobileOpen={mobileMenuOpen}
         onCloseMobile={() => setMobileMenuOpen(false)}
@@ -1091,6 +1177,16 @@ export default function App() {
                   onDeleteCrm={handleDeleteCrm}
                   onGenerateOffer={handleGenerateOffer}
                   busyId={busyActionId}
+                />
+              )}
+
+              {activeSection === 'outreach' && (
+                <OutreachView
+                  businesses={businesses}
+                  categories={categories}
+                  onNavigate={setActiveSection}
+                  onUnhandledRepliesChange={setUnhandledRepliesCount}
+                  onNotify={handleOutreachNotify}
                 />
               )}
 
